@@ -159,7 +159,7 @@ class RouteStopoverAgent(BaseTripAgent):
             "For ROAD trips: space rest/scenic stops every 2-3 hours (130-200 miles), mark vehicle refuel zones "
             "based on the user's vehicle tank capacity and MPG (keeping ~25% fuel reserve), and add overnight stopovers if one-way drive > 7.5 hours. "
             "For FLIGHT trips: pick best airports, typical nonstop/1-stop airlines, flight time, round-trip fare estimate, "
-            "and scenic destination day-trip loops. Return strictly valid JSON matching the schema."
+            "and scenic destination day-trip loops. Also include 3-4 concrete nearby_cities (actual named cities/towns within 25-115 miles of the destination for optional day trips). Return strictly valid JSON matching the schema."
         )
 
     def json_schema(self) -> Dict[str, Any]:
@@ -241,6 +241,22 @@ class RouteStopoverAgent(BaseTripAgent):
                             "why": {"type": "string"},
                         },
                         "required": ["name", "area", "lat", "lng", "category", "is_scenic", "why"],
+                    },
+                },
+                "nearby_cities": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "distance_miles": {"type": "number"},
+                            "drive_minutes": {"type": "integer"},
+                            "direction": {"type": "string"},
+                            "lat": {"type": "number"},
+                            "lng": {"type": "number"},
+                            "tagline": {"type": "string"},
+                        },
+                        "required": ["city", "distance_miles", "drive_minutes", "tagline"],
                     },
                 },
             },
