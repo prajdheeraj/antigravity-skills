@@ -1,0 +1,4 @@
+# Official Gemini SDK (Interactions API + Google Search grounding).
+# Optional: app.py also runs out of the box with zero installs using Python stdlib
+# (both Interactive Demo Mode and Gemini Interactions REST API fallback).
+google-genai>=3.8.0
