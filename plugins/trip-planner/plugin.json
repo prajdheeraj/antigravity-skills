@@ -1,0 +1,12 @@
+{
+  "name": "trip-planner",
+  "displayName": "Trip Planner Multi-Agent",
+  "version": "1.0.0",
+  "description": "Multi-agent road and flight trip planner with 8 dedicated specialist subagents for routes and stopovers, weather, BMW X3 (30 MPG) low-cost fuel optimization, 3-star+ hotels with heated pools and free parking, chicken/veg/goat dining, cross-platform recent effective ratings, optimal trip length, and full cost estimation.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Plan a 5-day road trip from Dallas to Santa Fe in my BMW X3 with fuel stops, heated-pool hotels, and chicken/veg/goat dining",
+    "Plan a 4-day flight trip from Austin to Seattle with 3-star+ heated-pool hotels, cross-platform ratings, itinerary, and cost estimate",
+    "Compare driving my BMW X3 vs flying from Chicago to Nashville for 4 days and suggest the optimal trip length"
+  ]
+}

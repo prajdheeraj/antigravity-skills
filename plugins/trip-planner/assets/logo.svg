@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F4C81"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% empty margin baked in (26px on each side) -->
+  <rect x="26" y="26" width="204" height="204" rx="44" fill="url(#bgGrad)"/>
+  <!-- Subtle compass ring -->
+  <circle cx="128" cy="128" r="76" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4" stroke-dasharray="10 8"/>
+  <!-- Curved scenic highway route -->
+  <path d="M 68 186 C 92 152, 162 156, 178 108" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 68 186 C 92 152, 162 156, 178 108" fill="none" stroke="#0F4C81" stroke-width="3" stroke-dasharray="8 8" stroke-linecap="round"/>
+  <!-- Origin node -->
+  <circle cx="68" cy="186" r="10" fill="#34D399" stroke="#FFFFFF" stroke-width="4"/>
+  <!-- Stopover node -->
+  <circle cx="128" cy="147" r="8" fill="#FBBF24" stroke="#FFFFFF" stroke-width="3"/>
+  <!-- Destination pin -->
+  <path d="M 178 58 C 161 58 148 71 148 88 C 148 110 178 134 178 134 C 178 134 208 110 208 88 C 208 71 195 58 178 58 Z" fill="url(#accentGrad)" stroke="#FFFFFF" stroke-width="4"/>
+  <circle cx="178" cy="87" r="11" fill="#FFFFFF"/>
+  <!-- Minimalist plane silhouette top-left -->
+  <path d="M 64 82 L 88 74 L 96 58 L 103 60 L 100 76 L 118 71 L 122 65 L 127 67 L 124 76 L 131 82 L 126 85 L 116 82 L 101 89 L 104 105 L 97 107 L 90 91 L 67 93 Z" fill="#FFFFFF" opacity="0.95"/>
+</svg>
