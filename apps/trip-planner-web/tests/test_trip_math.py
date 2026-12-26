@@ -13,6 +13,7 @@ if ROOT not in sys.path:
 from engine.agents import TripOrchestrator
 from engine.availability import check_attraction_availability, check_hotel_availability
 from engine.customizer import customize_trip_plan, haversine_miles
+from engine.link_resolver import clean_place_name, match_citation_url, sanitize_url
 from engine.trip_math import (
     compute_effective_rating,
     estimate_trip_cost,
@@ -164,9 +165,9 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
             {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
         )
         base_cust = customize_trip_plan(plan, selected_hotel_name="El Rey Court")
-        lodge_cust = customize_trip_plan(plan, selected_hotel_name="The Lodge at Santa Fe")
+        lodge_cust = customize_trip_plan(plan, selected_hotel_name="Hotel Glorieta (formerly The Lodge at Santa Fe)")
 
-        # Lodge at Santa Fe is closer to Santa Fe Plaza than El Rey Court, and has no free breakfast
+        # Hotel Glorieta is closer to Santa Fe Plaza than El Rey Court, and has no free breakfast
         plaza_base = next(s for s in base_cust["spots"] if "Plaza" in s["name"])
         plaza_lodge = next(s for s in lodge_cust["spots"] if "Plaza" in s["name"])
         self.assertLess(plaza_lodge["distance_from_hotel_miles"], plaza_base["distance_from_hotel_miles"])
@@ -174,7 +175,7 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         self.assertEqual(lodge_cust["budget"]["breakfast_savings_applied"], 0.0)
         self.assertGreater(lodge_cust["budget"]["total_expected"], base_cust["budget"]["total_expected"])
         # Itinerary mentions selected hotel
-        self.assertTrue(any("The Lodge at Santa Fe" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
+        self.assertTrue(any("Hotel Glorieta" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
 
     def test_scenic_route_option_updates_mileage_fuel_and_waypoints(self):
         plan = TripOrchestrator(force_demo=True).execute(
@@ -331,6 +332,77 @@ class TestCustomizableVehicleAndCuisines(unittest.TestCase):
         self.assertIn("Korean", groups)
         self.assertEqual(plan["customization"]["preferences"]["cuisines"], ["Italian", "Thai", "Korean"])
         self.assertEqual(plan["customization"]["preferences"]["dietary_options"], ["Chicken", "Vegetarian (Veg)", "Seafood"])
+
+
+class TestVerifiedLinksAndResolver(unittest.TestCase):
+    def test_sanitize_and_citation_matching(self):
+        self.assertIsNone(sanitize_url("https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"))
+        self.assertIsNone(sanitize_url("https://www.yelp.com/biz/foo", allow_aggregators=False))
+        self.assertEqual(sanitize_url("www.elreycourt.com/"), "https://www.elreycourt.com/")
+        self.assertEqual(clean_place_name("Indian Oven (Amarillo Stopover Lunch)"), "Indian Oven")
+        self.assertEqual(clean_place_name("Palo Duro Canyon Overlook (En-Route Detour)"), "Palo Duro Canyon Overlook")
+
+        matched = match_citation_url(
+            "Paper Dosa",
+            [
+                {"title": "TripAdvisor reviews", "url": "https://www.tripadvisor.com/paper-dosa"},
+                {"title": "Paper Dosa Official Site", "url": "https://paper-dosa.com/"},
+            ],
+        )
+        self.assertEqual(matched, "https://paper-dosa.com/")
+
+    def test_demo_road_links_are_actual_and_accurate(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
+        )
+        cust = plan["customization"]
+        # Hotel Glorieta (rebranded from The Lodge at Santa Fe) has actual URL
+        glorieta = next(h for h in cust["hotels"] if "Glorieta" in h["name"])
+        self.assertEqual(glorieta["availability"]["booking_links"][0]["url"], "https://www.hotelglorietasantafe.com/")
+        # Hotels.com uses separate destination + hotelName; Google Hotels uses checkin/checkout params
+        hc = next(l["url"] for l in glorieta["availability"]["booking_links"] if l["provider"] == "Hotels.com")
+        gh = next(l["url"] for l in glorieta["availability"]["booking_links"] if l["provider"] == "Google Hotels")
+        self.assertIn("hotelName=", hc)
+        self.assertIn("destination=Santa+Fe", hc)
+        self.assertIn("&checkin=", gh)
+
+        # Amarillo stopover restaurant must NOT search Santa Fe & must use actual official URL
+        indian_oven = next(r for r in cust["restaurants"] if "Indian Oven" in r["name"])
+        self.assertEqual(indian_oven["booking_links"][0]["url"], "https://www.indian-oven.com/")
+        yelp_link = next(l["url"] for l in indian_oven["booking_links"] if l["provider"] == "Yelp")
+        self.assertIn("find_loc=Amarillo", yelp_link)
+        self.assertNotIn("Santa+Fe", yelp_link)
+        # Walk-in restaurants must NOT have bogus OpenTable search links
+        for r in cust["restaurants"]:
+            if not r.get("accepts_opentable"):
+                self.assertFalse(any(l["provider"] == "OpenTable" for l in r["booking_links"]))
+
+        # Free parks/overlooks must NOT show paid Viator search links; Palo Duro has direct parkId=1200105
+        palo = next(s for s in cust["spots"] if "Palo Duro" in s["name"])
+        self.assertIn("parkId=1200105", palo["availability"]["booking_links"][0]["url"])
+        self.assertFalse(any(l["provider"] == "Viator" for l in palo["availability"]["booking_links"]))
+        meow = next(s for s in cust["spots"] if "Meow Wolf" in s["name"])
+        self.assertEqual(meow["availability"]["booking_links"][0]["url"], "https://meowwolf.com/visit/santa-fe")
+
+    def test_demo_flight_links_are_actual_and_accurate(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "flight", "origin": "Austin, TX", "destination": "Seattle, WA", "days": 4, "travelers": 2}
+        )
+        cust = plan["customization"]
+        kerry = next(s for s in cust["spots"] if "Kerry Park" in s["name"])
+        self.assertEqual(kerry["availability"]["booking_links"][0]["url"], "https://www.seattle.gov/parks/find/parks/kerry-park")
+        self.assertFalse(any(l["provider"] == "Viator" for l in kerry["availability"]["booking_links"]))
+        rainier = next(s for s in cust["spots"] if "Rainier" in s["name"])
+        self.assertEqual(rainier["availability"]["booking_links"][0]["url"], "https://www.nps.gov/mora/index.htm")
+        ferry = next(s for s in cust["spots"] if "Bainbridge" in s["name"])
+        self.assertIn("route=sea-bi", ferry["availability"]["booking_links"][0]["url"])
+        fogon = next(r for r in cust["restaurants"] if "Fogón" in r["name"])
+        self.assertEqual(fogon["booking_links"][0]["url"], "https://www.fogonseattle.com/")
+
+    def test_epa_verify_link_has_no_broken_powersearch_param(self):
+        specs = lookup_vehicle_specs("BMW X3", use_live=False, allow_network=False)
+        for lnk in specs["verify_links"]:
+            self.assertNotIn("PowerSearch.do", lnk["url"])
 
 
 if __name__ == "__main__":

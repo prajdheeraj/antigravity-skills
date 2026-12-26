@@ -32,6 +32,7 @@ if BASE_DIR not in sys.path:
 from engine.agents import TripOrchestrator, get_agent_catalog
 from engine.availability import check_attraction_availability, check_hotel_availability
 from engine.customizer import customize_trip_plan
+from engine.link_resolver import resolve_place_via_osm, verify_url_reachable
 from engine.gemini_client import (
     ALLOWED_MODELS,
     DEFAULT_MODEL,
@@ -85,6 +86,7 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "status": "ok",
+                    "api_version": "2.2",
                     "has_env_api_key": bool(os.environ.get("GEMINI_API_KEY")),
                     "has_genai_sdk": HAS_GENAI_SDK,
                     "default_model": os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL,
@@ -211,6 +213,34 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                     allow_network=bool(payload.get("allow_network", True)),
                 )
                 self._send_json(HTTPStatus.OK, specs)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/links/resolve":
+            try:
+                place_name = (payload.get("name") or "").strip()
+                city = (payload.get("city") or payload.get("destination") or "").strip()
+                existing_url = (payload.get("url") or "").strip()
+                verify_existing = bool(payload.get("verify", False))
+                osm = resolve_place_via_osm(place_name, city) if place_name else {"website": None, "address": None, "osm_url": None}
+                verified_ok = None
+                resolved_url = osm.get("website") or existing_url or None
+                if verify_existing and resolved_url:
+                    verified_ok, final_u = verify_url_reachable(resolved_url)
+                    if verified_ok and final_u:
+                        resolved_url = final_u
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "name": place_name,
+                        "city": city,
+                        "official_url": resolved_url,
+                        "address": osm.get("address"),
+                        "osm_url": osm.get("osm_url"),
+                        "verified": verified_ok,
+                    },
+                )
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return

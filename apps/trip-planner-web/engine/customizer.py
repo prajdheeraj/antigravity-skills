@@ -260,7 +260,16 @@ def customize_trip_plan(
             "distance_from_hotel_miles": road_mi,
             "drive_minutes_from_hotel": drive_min,
             "is_stopover": is_stopover,
-            "booking_links": build_restaurant_links(r.get("name", "Restaurant"), destination),
+            "booking_links": build_restaurant_links(
+                restaurant_name=r.get("name", "Restaurant"),
+                destination=destination,
+                official_url=r.get("official_url") or r.get("official_booking_url"),
+                reservation_url=r.get("reservation_url"),
+                yelp_url=r.get("yelp_url"),
+                address=r.get("address"),
+                city_override=r.get("city"),
+                accepts_opentable=bool(r.get("accepts_opentable", False)),
+            ),
         }
         enriched_restaurants.append(item)
         if is_stopover:

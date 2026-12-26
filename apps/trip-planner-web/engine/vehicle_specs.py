@@ -232,6 +232,79 @@ def _lookup_via_gemini(
     }
 
 
+def _lookup_epa_vehicle_page(vehicle_name: str) -> Tuple[Optional[str], Optional[float]]:
+    """Resolve exact EPA FuelEconomy.gov vehicle page URL and combined MPG via official REST API (no key needed)."""
+    cleaned = re.sub(r"^\s*(19|20)\d{2}\s+", "", (vehicle_name or "").strip())
+    year_m = re.match(r"^\s*((?:19|20)\d{2})\s+", (vehicle_name or "").strip())
+    years = [int(year_m.group(1))] if year_m else [2025, 2024, 2023]
+    tokens = cleaned.split()
+    if len(tokens) < 2:
+        return None, None
+    make_guess = tokens[0]
+    model_guess = " ".join(tokens[1:]).lower()
+
+    for yr in years:
+        try:
+            makes_data = _fetch_json(
+                f"https://www.fueleconomy.gov/ws/rest/vehicle/menu/make?year={yr}",
+                timeout=3.0,
+            )
+            raw_makes = (makes_data or {}).get("menuItem") or []
+            if isinstance(raw_makes, dict):
+                raw_makes = [raw_makes]
+            make_val = None
+            for m in raw_makes:
+                v = str(m.get("value") or "")
+                if v.lower() == make_guess.lower() or v.lower().startswith(make_guess.lower()):
+                    make_val = v
+                    break
+            if not make_val:
+                continue
+
+            models_data = _fetch_json(
+                f"https://www.fueleconomy.gov/ws/rest/vehicle/menu/model?year={yr}&make={urllib.parse.quote(make_val)}",
+                timeout=3.0,
+            )
+            raw_models = (models_data or {}).get("menuItem") or []
+            if isinstance(raw_models, dict):
+                raw_models = [raw_models]
+            model_val = None
+            for md in raw_models:
+                v = str(md.get("value") or "")
+                v_low = v.lower()
+                if v_low == model_guess or model_guess in v_low or v_low in model_guess:
+                    model_val = v
+                    break
+            if not model_val:
+                continue
+
+            opts_data = _fetch_json(
+                f"https://www.fueleconomy.gov/ws/rest/vehicle/menu/options?year={yr}&make={urllib.parse.quote(make_val)}&model={urllib.parse.quote(model_val)}",
+                timeout=3.0,
+            )
+            raw_opts = (opts_data or {}).get("menuItem") or []
+            if isinstance(raw_opts, dict):
+                raw_opts = [raw_opts]
+            if not raw_opts:
+                continue
+            epa_id = str(raw_opts[0].get("value") or "").strip()
+            if not epa_id.isdigit():
+                continue
+
+            epa_url = f"https://www.fueleconomy.gov/feg/noframes/{epa_id}.shtml"
+            veh_data = _fetch_json(f"https://www.fueleconomy.gov/ws/rest/vehicle/{epa_id}", timeout=3.0)
+            comb_mpg = None
+            if veh_data and veh_data.get("comb08"):
+                try:
+                    comb_mpg = float(veh_data["comb08"])
+                except (ValueError, TypeError):
+                    pass
+            return epa_url, comb_mpg
+        except Exception:
+            continue
+    return None, None
+
+
 def lookup_vehicle_specs(
     vehicle_name: str,
     runner: Optional[GeminiInteractionsRunner] = None,
@@ -243,12 +316,11 @@ def lookup_vehicle_specs(
     catalog_match = find_catalog_vehicle(cleaned)
     google_search_url = (
         "https://www.google.com/search?q="
-        + urllib.parse.quote(f"{cleaned} fuel tank capacity gallons mpg")
+        + urllib.parse.quote_plus(f"{cleaned} fuel tank capacity gallons specs")
     )
-    fueleconomy_url = (
-        "https://www.fueleconomy.gov/feg/PowerSearch.do?action=noform&path=1&year1=2020&year2=2026&vtype=All&srchtyp=ymm&rowLimit=50&pageno=1&sortBy=Comb&tabView=0&search="
-        + urllib.parse.quote(cleaned)
-    )
+    fueleconomy_url = "https://www.fueleconomy.gov/feg/findacar.shtml"
+    epa_exact_url: Optional[str] = None
+    wiki_url: Optional[str] = None
 
     tank_gallons: Optional[float] = None
     typical_mpg: Optional[float] = catalog_match["mpg"] if catalog_match else None
@@ -274,17 +346,26 @@ def lookup_vehicle_specs(
         except Exception:
             pass
 
-    # 2. Try direct public web lookup (Wikipedia + DuckDuckGo) — no API key needed!
-    if tank_gallons is None and use_live and allow_network:
-        gal, src_u, msg = _lookup_via_wikipedia_web(cleaned)
-        if gal is None:
-            gal, src_u, msg = _lookup_via_duckduckgo_web(cleaned)
-        if gal is not None:
-            tank_gallons = gal
-            source = "Live Web Lookup (Wikipedia / Web)"
-            source_url = src_u or google_search_url
-            note = msg
-            web_fetched = True
+    # 2. Try direct public web lookup (Wikipedia + DuckDuckGo + Official EPA API) — no API key needed!
+    if use_live and allow_network:
+        epa_exact_url, epa_mpg = _lookup_epa_vehicle_page(cleaned)
+        if epa_exact_url:
+            fueleconomy_url = epa_exact_url
+        if epa_mpg and typical_mpg is None:
+            typical_mpg = epa_mpg
+
+        if tank_gallons is None:
+            gal, src_u, msg = _lookup_via_wikipedia_web(cleaned)
+            if src_u and "wikipedia.org" in src_u:
+                wiki_url = src_u
+            if gal is None:
+                gal, src_u, msg = _lookup_via_duckduckgo_web(cleaned)
+            if gal is not None:
+                tank_gallons = gal
+                source = "Live Web Lookup (Wikipedia / EPA)"
+                source_url = src_u or fueleconomy_url
+                note = msg
+                web_fetched = True
 
     # 3. Fallback to verified catalog or sensible SUV/sedan default
     if tank_gallons is None:
@@ -293,6 +374,7 @@ def lookup_vehicle_specs(
             typical_mpg = float(catalog_match["mpg"])
             rec_octane = int(catalog_match["min_octane"])
             source = "Verified Vehicle Catalog"
+            source_url = epa_exact_url or fueleconomy_url
             note = (
                 f"Matched {catalog_match['name']} ({catalog_match['category']}): "
                 f"{tank_gallons:.1f} gal tank, ~{typical_mpg:.0f} MPG, min {rec_octane} octane."
@@ -301,7 +383,7 @@ def lookup_vehicle_specs(
             tank_gallons = 16.5
             typical_mpg = typical_mpg or 28.0
             source = "Default Estimate (Edit Manually or Add Gemini Key)"
-            source_url = google_search_url
+            source_url = epa_exact_url or google_search_url
             note = (
                 f"Could not fetch live tank specs for '{cleaned}' — defaulted to 16.5 gal. "
                 f"You can edit Tank (gal) & MPG directly or check specs online."
@@ -310,6 +392,16 @@ def lookup_vehicle_specs(
     eff_mpg = float(typical_mpg or 28.0)
     full_range = round(tank_gallons * eff_mpg, 1)
     safe_interval = compute_safe_refuel_interval(tank_gallons, eff_mpg)
+
+    verify_links: List[Dict[str, str]] = [
+        {
+            "label": "EPA Official Vehicle Specs" if epa_exact_url else "EPA FuelEconomy.gov",
+            "url": fueleconomy_url,
+        },
+    ]
+    if wiki_url:
+        verify_links.append({"label": "Wikipedia Specs Page", "url": wiki_url})
+    verify_links.append({"label": "Search Tank Specs on Google", "url": google_search_url})
 
     return {
         "vehicle_name": cleaned,
@@ -321,9 +413,6 @@ def lookup_vehicle_specs(
         "web_fetched": web_fetched,
         "source": source,
         "source_url": source_url,
-        "verify_links": [
-            {"label": "Verify Specs on Google", "url": google_search_url},
-            {"label": "EPA FuelEconomy.gov", "url": fueleconomy_url},
-        ],
+        "verify_links": verify_links,
         "note": note,
     }
