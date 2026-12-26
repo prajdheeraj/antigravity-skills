@@ -10,7 +10,88 @@ are calculated live by `engine.trip_math` and `engine.customizer`.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List
+
+
+def _normalize_pref_list(raw: Any, default: List[str]) -> List[str]:
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        return items if items else list(default)
+    if isinstance(raw, str) and raw.strip():
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        return items if items else list(default)
+    return list(default)
+
+
+def _select_demo_restaurants(
+    all_restaurants: List[Dict[str, Any]],
+    cuisines: List[str],
+    destination: str,
+    dest_lat: float,
+    dest_lng: float,
+) -> List[Dict[str, Any]]:
+    """Filter/prioritize demo restaurants to match the user's chosen cuisines."""
+    if not cuisines:
+        return all_restaurants
+
+    wanted_low = [c.lower() for c in cuisines]
+
+    def _matches(rest: Dict[str, Any], target_low: str) -> bool:
+        grp = (rest.get("cuisine_group") or "").lower()
+        cui = (rest.get("cuisine") or "").lower()
+        tokens = [t.strip() for t in target_low.replace("&", "/").split("/") if t.strip()]
+        if target_low in grp or target_low in cui or grp in target_low:
+            return True
+        return any(tok in grp or tok in cui for tok in tokens if len(tok) >= 3)
+
+    matched: List[Dict[str, Any]] = []
+    seen_names = set()
+    missing_cuisines: List[str] = []
+
+    for idx, c_label in enumerate(cuisines):
+        c_low = wanted_low[idx]
+        found_for_cuisine = False
+        for r in all_restaurants:
+            if _matches(r, c_low):
+                found_for_cuisine = True
+                if r["name"] not in seen_names:
+                    matched.append(r)
+                    seen_names.add(r["name"])
+        if not found_for_cuisine:
+            missing_cuisines.append(c_label)
+
+    # Synthesize helpful demo previews for any custom cuisine not in the built-in sample list
+    for idx, custom_c in enumerate(missing_cuisines[:3]):
+        offset = 0.008 * (idx + 1)
+        matched.append({
+            "name": f"{custom_c} Kitchen & Bistro ({destination})",
+            "cuisine": f"Authentic {custom_c}",
+            "cuisine_group": custom_c,
+            "location": f"Central {destination}",
+            "lat": round(dest_lat + offset, 4),
+            "lng": round(dest_lng - offset * 0.7, 4),
+            "price_tier": "$$",
+            "avg_per_person": 27.0,
+            "chicken_pick": f"Signature {custom_c} Spiced Grilled Chicken Entree",
+            "veg_pick": f"Chef's Seasonal Vegetarian {custom_c} Specialty Platter",
+            "goat_pick": f"Slow-Braised {custom_c} Goat / Lamb House Special (or ask for daily special)",
+            "seafood_pick": f"Pan-Seared {custom_c} Coastal Catch",
+            "ambiance": f"Lively local favorite showcasing authentic {custom_c} flavors (Demo Mode preview — add a Gemini API key for live Google Search restaurant picks).",
+            "user_feedback_summary": f"Demo preview for your custom '{custom_c}' preference. Connect a Gemini API key in Settings to pull live top-reviewed {custom_c} spots in {destination}.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 920},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 410},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 215},
+                ],
+                "recent_rating_5": 4.64,
+                "recent_trend": "stable",
+                "pros": [f"Matches your custom {custom_c} preference", "Strong chicken & vegetarian balance"],
+                "red_flags": ["Demo placeholder — enable Live Gemini Search for real-time local venues"],
+            },
+        })
+
+    return matched if matched else all_restaurants
 
 
 def build_demo_bundle(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -20,13 +101,30 @@ def build_demo_bundle(req: Dict[str, Any]) -> Dict[str, Any]:
     destination = (req.get("destination") or ("Santa Fe, NM" if mode == "road" else "Seattle, WA")).strip()
     requested_days = max(1, int(req.get("days") or 4))
     start_date = (req.get("start_date") or "2026-05-15").strip()
+    vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
+    cuisines = _normalize_pref_list(
+        req.get("cuisines"),
+        ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+    )
+    dietary_options = _normalize_pref_list(
+        req.get("dietary_options"),
+        ["Chicken", "Vegetarian (Veg)", "Goat Meat"],
+    )
 
     if mode == "road":
-        return _road_demo(origin, destination, requested_days, start_date)
-    return _flight_demo(origin, destination, requested_days, start_date)
+        return _road_demo(origin, destination, requested_days, start_date, vehicle_name, cuisines, dietary_options)
+    return _flight_demo(origin, destination, requested_days, start_date, vehicle_name, cuisines, dietary_options)
 
 
-def _road_demo(origin: str, destination: str, requested_days: int, start_date: str) -> Dict[str, Any]:
+def _road_demo(
+    origin: str,
+    destination: str,
+    requested_days: int,
+    start_date: str,
+    vehicle_name: str = "BMW X3",
+    cuisines: List[str] = None,
+    dietary_options: List[str] = None,
+) -> Dict[str, Any]:
     is_default = ("dallas" in origin.lower() and "santa fe" in destination.lower())
     one_way_miles = 640.0 if is_default else 560.0
     one_way_hours = 9.5 if is_default else 8.4
@@ -81,7 +179,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "one_way_miles": one_way_miles + 58.0,
                 "one_way_drive_hours": round(one_way_hours + 1.2, 1),
                 "scenic_score": 4.9,
-                "description": "Adds red-rock Palo Duro Canyon rim vistas, artistic mining town Madrid, and twisty NM-14 Turquoise Trail curves tailor-made for the BMW X3.",
+                "description": f"Adds red-rock Palo Duro Canyon rim vistas, artistic mining town Madrid, and twisty NM-14 Turquoise Trail curves tailor-made for your {vehicle_name}.",
                 "waypoints": [
                     [32.7767, -96.7970],  # Dallas
                     [33.9137, -98.4934],  # Wichita Falls
@@ -146,7 +244,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "cumulative_hours": 5.4,
                 "stop_type": "Fuel Zone + Lunch + Scenic",
                 "dwell_minutes": 75,
-                "why": "Ideal BMW X3 refuel window (~365 mi), Palo Duro Canyon rim detour, and top Indian/goat lunch.",
+                "why": f"Ideal {vehicle_name} refuel window (~365 mi), Palo Duro Canyon rim detour, and top stopover lunch.",
             },
             {
                 "order": 3,
@@ -284,7 +382,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "timed_entry_required": False,
                 "booking_note": "$5 day-use parking fee at self-pay station; no reservation needed for scenic overlooks.",
                 "official_booking_url": "https://www.emnrd.nm.gov/spd/find-a-park/hyde-memorial-state-park/" if is_default else "",
-                "why": "Twisty scenic alpine drive in the BMW X3 up to 10,000 ft pines with sweeping sunset vistas.",
+                "why": f"Twisty scenic alpine drive in your {vehicle_name} up to 10,000 ft pines with sweeping sunset vistas.",
             },
             {
                 "id": "spot-palo-duro",
@@ -651,7 +749,96 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "red_flags": ["Closes between lunch and dinner (2:30–5:00 PM)"],
             },
         },
+        {
+            "name": "Andiamo!" if is_default else f"Trattoria Bellavista ({destination})",
+            "cuisine": "Artisan Italian",
+            "cuisine_group": "Italian",
+            "location": f"Railyard District, {destination}",
+            "lat": 35.6812,
+            "lng": -105.9488,
+            "price_tier": "$$$",
+            "avg_per_person": 36.0,
+            "chicken_pick": "Herb-Roasted Free-Range Chicken Piccata with Capers & Polenta",
+            "veg_pick": "House-Made Wild Mushroom Ravioli & Roasted Eggplant Parmigiana",
+            "goat_pick": "Slow-Braised Tuscan Goat / Lamb Ragù Pappardelle (seasonal special)",
+            "seafood_pick": "Saffron Seafood Cioppino with Garlic Crostini",
+            "ambiance": "Intimate, lively neighborhood trattoria with candlelit tables and handmade pasta.",
+            "user_feedback_summary": "Diners across Google & TripAdvisor rave about the silky handmade pastas, cozy Railyard charm, and attentive servers.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 1240},
+                    {"platform": "Yelp", "rating": 4.6, "scale": 5, "review_count": 690},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 580},
+                ],
+                "recent_rating_5": 4.72,
+                "recent_trend": "stable",
+                "pros": ["Fresh handmade pasta & vibrant vegetarian options", "Warm, romantic ambiance"],
+                "red_flags": ["Book 3–5 days ahead for Fri–Sat dinner"],
+            },
+        },
+        {
+            "name": "Thai Cafe & Noodle Treats" if is_default else f"Saffron Lotus Thai & Sushi ({destination})",
+            "cuisine": "Thai & Japanese",
+            "cuisine_group": "Thai",
+            "location": f"Midtown, {destination}",
+            "lat": 35.6645,
+            "lng": -105.9702,
+            "price_tier": "$$",
+            "avg_per_person": 24.0,
+            "chicken_pick": "Crispy Basil Chicken Pad Kra Pao & Green Curry Chicken",
+            "veg_pick": "Tofu Pad See Ew, Panang Vegetable Curry & Fresh Summer Rolls",
+            "goat_pick": "Spiced Massaman Curry (ask for braised goat/lamb special)",
+            "seafood_pick": "Chili Lime Garlic Shrimp & Salmon Teriyaki Bowl",
+            "ambiance": "Relaxed, aromatic kitchen prized by locals for made-to-order spice levels.",
+            "user_feedback_summary": "Local regulars praise the authentic Thai heat levels, generous tofu/veg curries, and crisp basil stir-fries.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 980},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 510},
+                    {"platform": "TripAdvisor", "rating": 4.5, "scale": 5, "review_count": 210},
+                ],
+                "recent_rating_5": 4.62,
+                "recent_trend": "improving",
+                "pros": ["Customizable spice levels & crisp fresh vegetables", "Great value & quick seating"],
+                "red_flags": ["Cozy dining room fills quickly at peak dinner"],
+            },
+        },
+        {
+            "name": "Cowgirl BBQ & Grill" if is_default else f"Oak & Ember Smokehouse & Seafood ({destination})",
+            "cuisine": "American BBQ & Seafood",
+            "cuisine_group": "American / BBQ",
+            "location": f"Railyard, {destination}",
+            "lat": 35.6805,
+            "lng": -105.9465,
+            "price_tier": "$$",
+            "avg_per_person": 26.0,
+            "chicken_pick": "Hickory-Smoked Half Chicken with Green Chile Honey Glaze",
+            "veg_pick": "Smoked Portobello Fajitas, Black Bean Quinoa Burger & Grilled Corn",
+            "goat_pick": "Slow-Smoked Cabrito / Brisket & Rib Platter (weekend special)",
+            "seafood_pick": "Cedar-Planked Rainbow Trout & Blackened Fish Tacos",
+            "ambiance": "Festive indoor/patio smokehouse with live acoustic music and spacious courtyard.",
+            "user_feedback_summary": "Reviewers highlight the sunny live-music patio, juicy smoked chicken, and surprisingly strong vegetarian & grilled trout choices.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.5, "scale": 5, "review_count": 4300},
+                    {"platform": "Yelp", "rating": 4.3, "scale": 5, "review_count": 1950},
+                    {"platform": "TripAdvisor", "rating": 4.4, "scale": 5, "review_count": 1620},
+                ],
+                "recent_rating_5": 4.52,
+                "recent_trend": "stable",
+                "pros": ["Fun outdoor courtyard with live music", "Huge menu covering BBQ, seafood & vegetarian"],
+                "red_flags": ["Lively patio gets loud on Friday nights"],
+            },
+        },
     ]
+
+    restaurants = _select_demo_restaurants(
+        restaurants,
+        cuisines or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+        destination,
+        35.6870,
+        -105.9378,
+    )
 
     spot_reviews = [
         {"name": route["spots_to_visit"][0]["name"], "platforms": [{"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 14800}, {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 3900}, {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1750}], "recent_rating_5": 4.65, "recent_trend": "stable", "pros": ["Unforgettable immersive art for all ages"], "red_flags": ["Gets crowded midday — book 10 AM opening slot"]},
@@ -670,7 +857,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "title": f"Outbound Drive: {origin} → {destination} (via Amarillo Fuel & Lunch)",
             "weather": "79°F Sunny plains → 48°F Crisp evening",
             "blocks": [
-                {"time": "7:00 AM", "activity": f"Depart {origin} in BMW X3 on full tank (89+ octane).", "tag": "Route"},
+                {"time": "7:00 AM", "activity": f"Depart {origin} in {vehicle_name} on full tank (89+ octane).", "tag": "Route"},
                 {"time": "9:15 AM", "activity": "25-min coffee & stretch break in Wichita Falls (140 mi).", "tag": "Stopover"},
                 {"time": "12:30 PM", "activity": "Amarillo Fuel Stop (Costco 93 @ $3.45/gal — >$0.20 price-override beat Shell!) + Goat/Chicken/Veg lunch at Indian Oven.", "tag": "Fuel + Dining"},
                 {"time": "2:00 PM", "activity": "Optional 45-min scenic rim overlook detour at Palo Duro Canyon (4.8★).", "tag": "Scenic Spot"},
@@ -698,7 +885,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 {"time": "8:30 AM", "activity": "Free hotel breakfast + unhurried morning.", "tag": "Hotel"},
                 {"time": "10:00 AM", "activity": "Explore Santa Fe Plaza, Loretto Chapel & Georgia O'Keeffe Museum (4.5★–4.6★).", "tag": "Spot"},
                 {"time": "1:30 PM", "activity": "Stroll Canyon Road Arts District (4.7★) with local espresso & artisan galleries.", "tag": "Spot"},
-                {"time": "4:45 PM", "activity": "Scenic BMW X3 drive up Hyde Memorial State Park / Ski Basin Overlook (4.7★) for golden-hour views.", "tag": "Scenic Drive"},
+                {"time": "4:45 PM", "activity": f"Scenic {vehicle_name} drive up Hyde Memorial State Park / Ski Basin Overlook (4.7★) for golden-hour views.", "tag": "Scenic Drive"},
                 {"time": "7:30 PM", "activity": "Signature farewell dinner at Paper Dosa (4.7★) — Kerala Goat Curry, Chettinad Chicken & Crispy Masala Dosa.", "tag": "Dining"},
             ],
         },
@@ -727,7 +914,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
     }
 
 
-def _flight_demo(origin: str, destination: str, requested_days: int, start_date: str) -> Dict[str, Any]:
+def _flight_demo(
+    origin: str,
+    destination: str,
+    requested_days: int,
+    start_date: str,
+    vehicle_name: str = "BMW X3",
+    cuisines: List[str] = None,
+    dietary_options: List[str] = None,
+) -> Dict[str, Any]:
     is_default = ("austin" in origin.lower() and "seattle" in destination.lower())
     flight_hours = 4.3 if is_default else 3.5
 
@@ -1047,7 +1242,96 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
                 "red_flags": ["Limited street parking — easy evening lot"],
             },
         },
+        {
+            "name": "Tavolàta Belltown" if is_default else f"Osteria Corso ({destination})",
+            "cuisine": "Handmade Italian",
+            "cuisine_group": "Italian",
+            "location": f"Belltown, {destination}",
+            "lat": 47.6142,
+            "lng": -122.3468,
+            "price_tier": "$$$",
+            "avg_per_person": 38.0,
+            "chicken_pick": "Wood-Fired Herb Chicken with Lemon Jus & Polenta",
+            "veg_pick": "Fresh Burrata, Rigatoni Pomodoro & Truffle Mushroom Tagliatelle",
+            "goat_pick": "Braised Tuscan Goat / Lamb Ragù Rigatoni",
+            "seafood_pick": "Dungeness Crab & Manila Clam Linguine",
+            "ambiance": "Sleek industrial-warm Italian kitchen famed for fresh extruded pasta made daily.",
+            "user_feedback_summary": "Diners rave about the handmade pasta texture, lively communal tables, and attentive hospitality.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 2180},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1410},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 590},
+                ],
+                "recent_rating_5": 4.64,
+                "recent_trend": "stable",
+                "pros": ["Fresh handmade pasta & Pacific Northwest seafood pasta", "Great happy hour value"],
+                "red_flags": ["Book dinner reservations 4–7 days in advance"],
+            },
+        },
+        {
+            "name": "Pestle Rock Isan Thai" if is_default else f"Lotus Flame Thai & Japanese ({destination})",
+            "cuisine": "Northern Thai & Japanese",
+            "cuisine_group": "Thai",
+            "location": f"Ballard, {destination}",
+            "lat": 47.6660,
+            "lng": -122.3845,
+            "price_tier": "$$",
+            "avg_per_person": 28.0,
+            "chicken_pick": "Charcoal-Grilled Kai Yang Chicken & Crispy Spicy Chicken Larb",
+            "veg_pick": "Wok-Charred Mushroom Pad Kee Mao, Papaya Salad & Green Curry Veg",
+            "goat_pick": "Slow-Simmered Spicy Herbal Goat / Beef Curry (house special)",
+            "seafood_pick": "Steamed Chili-Lime Wild Salmon & Garlic Prawns",
+            "ambiance": "Vibrant Ballard Thai dining room recognized for bold, authentic Isan recipes.",
+            "user_feedback_summary": "Over 1,800 Google reviewers praise the smoky kai yang grilled chicken, bold wok flavors, and vibrant vegetarian options.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 1890},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1220},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 310},
+                ],
+                "recent_rating_5": 4.68,
+                "recent_trend": "improving",
+                "pros": ["Bold, authentic regional Thai dishes", "Easy vegetarian & gluten-free swaps"],
+                "red_flags": ["Walk-ins wait 25–35 min on weekends"],
+            },
+        },
+        {
+            "name": "Duke's Seafood & Woodfire Grill" if is_default else f"Harbor Grill & Smokehouse ({destination})",
+            "cuisine": "Pacific Northwest Seafood & American BBQ",
+            "cuisine_group": "Seafood",
+            "location": f"South Lake Union / Waterfront, {destination}",
+            "lat": 47.6269,
+            "lng": -122.3376,
+            "price_tier": "$$$",
+            "avg_per_person": 36.0,
+            "chicken_pick": "Alder-Smoked Free-Range Chicken with Roasted Garlic Mash",
+            "veg_pick": "Harvest Wild Mushroom Bowl, Roasted Heirloom Carrots & Quinoa Salad",
+            "goat_pick": "Slow-Braised Northwest Pasture Lamb / Goat Shank (seasonal)",
+            "seafood_pick": "Wild Alaskan King Salmon & Award-Winning Clam Chowder",
+            "ambiance": "Sunlit lakefront dining room with sustainable seafood, warm timber decor, and patio views.",
+            "user_feedback_summary": "Guests praise the ultra-fresh wild Alaskan salmon, scenic Lake Union patio, and warm Pacific Northwest service.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 3450},
+                    {"platform": "Yelp", "rating": 4.4, "scale": 5, "review_count": 1680},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 1120},
+                ],
+                "recent_rating_5": 4.63,
+                "recent_trend": "stable",
+                "pros": ["100% sustainable wild seafood & scenic waterfront patio", "Great gluten-free & chicken options"],
+                "red_flags": ["Reserve patio seating for sunny sunset evenings"],
+            },
+        },
     ]
+
+    restaurants = _select_demo_restaurants(
+        restaurants,
+        cuisines or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+        destination,
+        47.6062,
+        -122.3321,
+    )
 
     spot_reviews = [
         {"name": route["spots_to_visit"][0]["name"], "platforms": [{"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 98000}, {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 29500}], "recent_rating_5": 4.68, "recent_trend": "stable", "pros": ["Iconic vibrant market energy"], "red_flags": ["Arrive before 10:30 AM to beat peak crowds"]},
