@@ -36,8 +36,10 @@ See [scoring_and_rules.md](./references/scoring_and_rules.md) for the exact filt
 
 ### Wave 1 — Foundation Route & Stopovers (Run First)
 Invoke **`route-stopover-agent`** (`TypeName: "route-stopover-agent"`):
-- Road mode: End-to-end highway route, one-way mileage, drive time, spaced rest/scenic stopovers every ~2–3 hrs, overnight stopover cities if one-way drive > 7.5 hrs, and top attractions/spots to visit along the route and at the destination.
-- Flight mode: Best origin/destination airports, nonstop/1-stop airline options & typical fares, airport-to-city transit or rental car recommendation, and destination sightseeing zones / day-trip routes.
+- Road mode: End-to-end highway route, one-way mileage, drive time, spaced rest/scenic stopovers every ~2–3 hrs, overnight stopover cities if one-way drive > 7.5 hrs, top attractions/spots to visit along the route and at the destination, AND **3–4 concrete Nearby Cities** (actual named day-trip cities within 25–115 miles instead of vague "surroundings").
+- Flight mode: Best origin/destination airports, nonstop/1-stop airline options & typical fares, airport-to-city transit or rental car recommendation, destination sightseeing zones, and **3–4 concrete Nearby Cities** for optional day excursions.
+
+**Optional Interactive Nearby-City Spot Discovery:** After listing concrete nearby cities, offer the user the option to select one or more nearby cities and ask which **spot types** they want to add there (**Museums & Art**, **Scenic Drives & Overlooks**, **Heritage & Historic Spots**, **Nature & Parks**, **Markets & Local Culture**), then merge the chosen spots into the itinerary (clustering same-city spots onto the same day).
 
 Wait for Wave 1 to report back before launching Wave 2.
 
@@ -63,5 +65,9 @@ Synthesize all 8 subagents' verified outputs into a clean, well-structured maste
 4. **BMW X3 (30 MPG) Fuel Stop Plan** (station brand, address/exit, chosen octane grade, price/gal, why it won including any `$0.20/gal` price override, gallons & total fuel cost)
 5. **Vetted 3-Star+ Hotels** (with amenity verification checklist: ★ tier, heated pool, free breakfast/restaurant, free parking, free Wi-Fi, ambiance notes, AND **Cross-Platform Effective Rating** table across Google, Hotels.com, TripAdvisor, Booking.com)
 6. **Curated Restaurants (Chicken, Veg & Goat Meat)** (signature dishes per category + Effective Rating across Google/Yelp/TripAdvisor)
-7. **Day-by-Day Timed Itinerary & Effective Ratings for Every Spot to Visit**
-8. **Itemized Trip Cost Estimate** (Low / Expected / Comfort, per-person total, and free breakfast / free parking savings highlighted)
+7. **Day-by-Day Timed Itinerary & Effective Ratings for Every Spot to Visit** (clustering nearby-city day trips together)
+8. **Separate Phone-Ready Google Maps Navigation Links (`https://www.google.com/maps/dir/?api=1&...`)**:
+   - **Outbound (Day 1 — Source → Destination)** with stopovers & chosen scenic route waypoints
+   - **Each Stay Day's Itinerary Separately (Day 2, Day 3, ...)** starting & ending at the selected hotel with that day's ordered spots
+   - **Return Trip (Final Day — Destination → Source)** with reversed highway stopovers (or hotel → fuel → airport in Flight Mode)
+9. **Itemized Trip Cost Estimate** (Low / Expected / Comfort, per-person total, and free breakfast / free parking savings highlighted)

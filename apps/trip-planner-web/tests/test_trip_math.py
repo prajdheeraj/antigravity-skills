@@ -14,6 +14,11 @@ from engine.agents import TripOrchestrator
 from engine.availability import check_attraction_availability, check_hotel_availability
 from engine.customizer import customize_trip_plan, haversine_miles
 from engine.link_resolver import clean_place_name, match_citation_url, sanitize_url
+from engine.nearby_cities import (
+    SPOT_TYPE_CATALOG,
+    discover_nearby_city_spots,
+    suggest_nearby_cities,
+)
 from engine.trip_math import (
     compute_effective_rating,
     estimate_trip_cost,
@@ -403,6 +408,125 @@ class TestVerifiedLinksAndResolver(unittest.TestCase):
         specs = lookup_vehicle_specs("BMW X3", use_live=False, allow_network=False)
         for lnk in specs["verify_links"]:
             self.assertNotIn("PowerSearch.do", lnk["url"])
+
+
+class TestNearbyCitiesAndPhoneNavLinks(unittest.TestCase):
+    def test_suggest_nearby_cities_returns_concrete_named_cities(self):
+        sf_cities = suggest_nearby_cities("Santa Fe, NM")
+        sf_names = [c["city"] for c in sf_cities]
+        self.assertIn("Taos, NM", sf_names)
+        self.assertIn("Albuquerque, NM", sf_names)
+        self.assertIn("Los Alamos, NM", sf_names)
+
+        sea_cities = suggest_nearby_cities("Seattle, WA")
+        sea_names = [c["city"] for c in sea_cities]
+        self.assertIn("Tacoma, WA", sea_names)
+        self.assertIn("Leavenworth, WA", sea_names)
+        self.assertGreaterEqual(len(SPOT_TYPE_CATALOG), 5)
+
+    def test_discover_nearby_city_spots_filters_by_spot_types_with_real_urls(self):
+        res = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["museums", "heritage"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        self.assertEqual(res["nearby_city"], "Taos, NM")
+        spots = res["spots"]
+        self.assertGreaterEqual(len(spots), 2)
+        for sp in spots:
+            self.assertIn(sp["spot_type"], ("museums", "heritage"))
+            self.assertTrue(sp["added_from_nearby_city"])
+            self.assertTrue(sp["official_booking_url"].startswith("https://"))
+
+        # Scenic drives filter returns Rio Grande Gorge Bridge
+        scenic_res = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["scenic_drives"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        self.assertTrue(any("Rio Grande Gorge" in s["name"] for s in scenic_res["spots"]))
+
+    def test_adding_nearby_city_spots_clusters_same_city_and_updates_phone_links(self):
+        # 5-day trip starting Thu May 14, 2026 -> Day 2 = Fri, Day 3 = Sat, Day 4 = Sun (all open for Taos!)
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "start_date": "2026-05-14",
+            "days": 5,
+            "travelers": 2,
+        })
+        taos_data = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["museums", "scenic_drives", "heritage"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        taos_spots = taos_data["spots"]
+        plan["results"]["route-stopover-agent"]["spots_to_visit"].extend(taos_spots)
+        selected_names = list(plan["customization"]["selections"]["selected_spot_names"]) + [
+            s["name"] for s in taos_spots
+        ]
+        cust = customize_trip_plan(plan, selected_spot_names=selected_names)
+
+        # Nearby-city spots (even >75 road miles away) must NOT be treated as Day 1 en-route stopovers
+        enriched_taos = [s for s in cust["spots"] if s.get("nearby_city") == "Taos, NM"]
+        self.assertEqual(len(enriched_taos), len(taos_spots))
+        for sp in enriched_taos:
+            self.assertFalse(sp["is_en_route"])
+            self.assertTrue(sp["is_nearby_city"])
+            self.assertIn(sp["scheduled_day"], (2, 3, 4))
+
+        # All open Taos spots cluster onto the SAME exploration day!
+        taos_days = {sp["scheduled_day"] for sp in enriched_taos}
+        self.assertEqual(len(taos_days), 1)
+        taos_day = next(iter(taos_days))
+
+        # Verify separate Phone Google Maps Links: Outbound, Each Stay Day (Days 2, 3, 4), and Return Trip!
+        nav = cust["navigation_links"]
+        self.assertEqual(nav["outbound"]["leg_type"], "outbound")
+        self.assertIn("https://www.google.com/maps/dir/?api=1", nav["outbound"]["google_maps_url"])
+        self.assertIn("origin=Dallas", nav["outbound"]["google_maps_url"])
+        self.assertIn("El+Rey+Court", nav["outbound"]["google_maps_url"])
+
+        daily = nav["daily_itineraries"]
+        self.assertEqual([d["day"] for d in daily], [2, 3, 4])
+        for d in daily:
+            self.assertIn("https://www.google.com/maps/dir/?api=1", d["google_maps_url"])
+            self.assertIn("origin=El+Rey+Court", d["google_maps_url"])
+            self.assertIn("destination=El+Rey+Court", d["google_maps_url"])
+
+        taos_leg = next(d for d in daily if d["day"] == taos_day)
+        self.assertEqual(taos_leg["nearby_city"], "Taos, NM")
+        self.assertIn("Taos+Pueblo", taos_leg["google_maps_url"])
+
+        ret = nav["return_trip"]
+        self.assertEqual(ret["leg_type"], "return")
+        self.assertEqual(ret["day"], 5)
+        self.assertIn("origin=El+Rey+Court", ret["google_maps_url"])
+        self.assertIn("destination=Dallas", ret["google_maps_url"])
+        self.assertIn("Outbound:", nav["combined_phone_pack_text"])
+        self.assertIn("Return Trip:", nav["combined_phone_pack_text"])
+
+        # Every custom itinerary day also exposes its own google_maps_url
+        for day_obj in cust["custom_itinerary_days"]:
+            self.assertTrue(day_obj["google_maps_url"].startswith("https://www.google.com/maps/dir/?api=1"))
+
+    def test_separate_phone_google_maps_links_flight_mode(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "flight",
+            "origin": "Austin, TX",
+            "destination": "Seattle, WA",
+            "start_date": "2026-06-12",
+            "days": 4,
+            "travelers": 2,
+        })
+        nav = plan["customization"]["navigation_links"]
+        self.assertIn("Seattle-Tacoma", nav["outbound"]["google_maps_url"])
+        self.assertEqual([d["day"] for d in nav["daily_itineraries"]], [2, 3])
+        self.assertIn("Seattle-Tacoma", nav["return_trip"]["google_maps_url"])
 
 
 if __name__ == "__main__":

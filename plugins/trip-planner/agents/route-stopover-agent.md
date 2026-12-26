@@ -33,3 +33,4 @@ Return a clean, structured response containing:
 2. **Ordered Stopover Table** (Stop #, City/Location, Cumulative Miles & Hours, Stop Type: `Rest / Scenic / Fuel Zone / Overnight`, Why Stop Here, Recommended Dwell Time)
 3. **Top Spots to Visit (Shortlist for Review Auditor)** (Name, Area/Stop, Category, Scenic?, Estimated Time Needed, Operating Hours & Closed Days, Timed-Entry Requirement, Official Ticket/Booking URL, Why It's Worth Visiting)
 4. **Alternative / Scenic Route Option** (e.g., scenic byway detour vs. fastest interstate, with mileage/time delta and highlights)
+5. **Nearby Cities for Optional Day Trips** (3–4 actual named nearby cities within 25–115 miles — never vague "surroundings" — with distance, drive time, direction, and signature strengths across Museums & Art, Scenic Drives, Heritage Spots, Nature & Parks, and Local Culture)

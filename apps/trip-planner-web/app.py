@@ -33,6 +33,11 @@ from engine.agents import TripOrchestrator, get_agent_catalog
 from engine.availability import check_attraction_availability, check_hotel_availability
 from engine.customizer import customize_trip_plan
 from engine.link_resolver import resolve_place_via_osm, verify_url_reachable
+from engine.nearby_cities import (
+    SPOT_TYPE_CATALOG,
+    discover_nearby_city_spots,
+    suggest_nearby_cities,
+)
 from engine.gemini_client import (
     ALLOWED_MODELS,
     DEFAULT_MODEL,
@@ -86,7 +91,7 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "status": "ok",
-                    "api_version": "2.2",
+                    "api_version": "2.3",
                     "has_env_api_key": bool(os.environ.get("GEMINI_API_KEY")),
                     "has_genai_sdk": HAS_GENAI_SDK,
                     "default_model": os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL,
@@ -95,6 +100,7 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                     "vehicle_catalog": VEHICLE_CATALOG,
                     "cuisine_defaults": DEFAULT_CUISINES,
                     "dietary_defaults": DEFAULT_DIETARY_OPTIONS,
+                    "spot_type_catalog": SPOT_TYPE_CATALOG,
                     "fuel_brand_preference": FUEL_BRAND_PREFERENCE,
                     "agents": get_agent_catalog(),
                 },
@@ -213,6 +219,58 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                     allow_network=bool(payload.get("allow_network", True)),
                 )
                 self._send_json(HTTPStatus.OK, specs)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/nearby-cities":
+            try:
+                destination = (payload.get("destination") or "").strip()
+                use_live = bool(payload.get("use_live", False))
+                runner = (
+                    GeminiInteractionsRunner(api_key=payload.get("api_key"), model=payload.get("model"))
+                    if use_live
+                    else None
+                )
+                cities = suggest_nearby_cities(
+                    destination=destination,
+                    dest_coords=payload.get("dest_coords"),
+                    runner=runner,
+                    use_live=use_live,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "destination": destination,
+                        "nearby_cities": cities,
+                        "spot_type_catalog": SPOT_TYPE_CATALOG,
+                    },
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/nearby-spots":
+            try:
+                nearby_city = (payload.get("nearby_city") or payload.get("city") or "").strip()
+                spot_types = payload.get("spot_types") or ["museums", "scenic_drives", "heritage"]
+                destination = (payload.get("destination") or "").strip()
+                use_live = bool(payload.get("use_live", False))
+                runner = (
+                    GeminiInteractionsRunner(api_key=payload.get("api_key"), model=payload.get("model"))
+                    if use_live
+                    else None
+                )
+                res = discover_nearby_city_spots(
+                    nearby_city=nearby_city,
+                    spot_types=spot_types,
+                    destination=destination,
+                    dest_coords=payload.get("dest_coords"),
+                    runner=runner,
+                    use_live=use_live,
+                    allow_network=bool(payload.get("allow_network", True)),
+                )
+                self._send_json(HTTPStatus.OK, res)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
