@@ -1,16 +1,49 @@
 /* Waypoint — 8-Agent Trip Planner Frontend + Interactive Map & Customizer */
 
+const FALLBACK_VEHICLE_CATALOG = [
+  { id: "bmw-x3", name: "BMW X3", category: "Luxury Compact SUV", mpg: 30, tank_gallons: 17.2, min_octane: 89 },
+  { id: "bmw-x5", name: "BMW X5", category: "Luxury Midsize SUV", mpg: 25, tank_gallons: 21.9, min_octane: 89 },
+  { id: "toyota-rav4", name: "Toyota RAV4", category: "Compact SUV", mpg: 30, tank_gallons: 14.5, min_octane: 87 },
+  { id: "toyota-rav4-hybrid", name: "Toyota RAV4 Hybrid", category: "Hybrid SUV", mpg: 40, tank_gallons: 14.5, min_octane: 87 },
+  { id: "toyota-camry", name: "Toyota Camry", category: "Midsize Sedan", mpg: 34, tank_gallons: 15.8, min_octane: 87 },
+  { id: "toyota-highlander", name: "Toyota Highlander", category: "3-Row SUV", mpg: 25, tank_gallons: 17.9, min_octane: 87 },
+  { id: "toyota-4runner", name: "Toyota 4Runner", category: "Off-Road SUV", mpg: 19, tank_gallons: 23.0, min_octane: 87 },
+  { id: "honda-crv", name: "Honda CR-V", category: "Compact SUV", mpg: 30, tank_gallons: 14.0, min_octane: 87 },
+  { id: "honda-crv-hybrid", name: "Honda CR-V Hybrid", category: "Hybrid SUV", mpg: 40, tank_gallons: 14.0, min_octane: 87 },
+  { id: "honda-accord", name: "Honda Accord", category: "Midsize Sedan", mpg: 33, tank_gallons: 14.8, min_octane: 87 },
+  { id: "honda-pilot", name: "Honda Pilot", category: "3-Row SUV", mpg: 22, tank_gallons: 18.5, min_octane: 87 },
+  { id: "subaru-outback", name: "Subaru Outback", category: "AWD Wagon / SUV", mpg: 29, tank_gallons: 18.5, min_octane: 87 },
+  { id: "mazda-cx5", name: "Mazda CX-5", category: "Compact SUV", mpg: 28, tank_gallons: 15.3, min_octane: 87 },
+  { id: "lexus-rx350", name: "Lexus RX 350", category: "Luxury Midsize SUV", mpg: 25, tank_gallons: 17.8, min_octane: 89 },
+  { id: "audi-q5", name: "Audi Q5", category: "Luxury Compact SUV", mpg: 26, tank_gallons: 18.5, min_octane: 91 },
+  { id: "mercedes-glc300", name: "Mercedes-Benz GLC 300", category: "Luxury Compact SUV", mpg: 28, tank_gallons: 17.4, min_octane: 91 },
+  { id: "porsche-macan", name: "Porsche Macan", category: "Performance SUV", mpg: 22, tank_gallons: 17.2, min_octane: 91 },
+  { id: "volvo-xc60", name: "Volvo XC60", category: "Luxury Compact SUV", mpg: 26, tank_gallons: 18.8, min_octane: 91 },
+  { id: "jeep-grand-cherokee", name: "Jeep Grand Cherokee", category: "Midsize SUV", mpg: 23, tank_gallons: 23.0, min_octane: 87 },
+  { id: "ford-explorer", name: "Ford Explorer", category: "3-Row SUV", mpg: 24, tank_gallons: 17.9, min_octane: 87 },
+  { id: "chevy-tahoe", name: "Chevrolet Tahoe", category: "Full-Size SUV", mpg: 18, tank_gallons: 24.0, min_octane: 87 },
+  { id: "hyundai-tucson", name: "Hyundai Tucson", category: "Compact SUV", mpg: 28, tank_gallons: 14.3, min_octane: 87 },
+  { id: "kia-telluride", name: "Kia Telluride", category: "3-Row SUV", mpg: 23, tank_gallons: 18.8, min_octane: 87 },
+  { id: "acura-mdx", name: "Acura MDX", category: "Luxury 3-Row SUV", mpg: 22, tank_gallons: 18.5, min_octane: 91 },
+];
+
 const state = {
   mode: "road",
   agents: [],
+  vehicleCatalog: [...FALLBACK_VEHICLE_CATALOG],
+  apiVersion: null,
   hasEnvApiKey: false,
   settings: {
     apiKey: "",
     model: "gemini-helium",
     forceDemo: "auto",
+    vehicleName: "BMW X3",
     mpg: 30,
+    tankGallons: 17.2,
     minOctane: 89,
     maxSpread: 0.20,
+    cuisines: ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+    dietaryOptions: ["Chicken", "Vegetarian (Veg)", "Goat Meat"],
   },
   lastPlan: null,
   customization: null,
@@ -33,7 +66,11 @@ const state = {
     spokes: true,
   },
   leafletMap: null,
+  leafletTileLayer: null,
+  activeTileStyle: null,
   leafletLayerGroup: null,
+  mapStyle: "osm", // "osm" | "carto" | "satellite" | "gmaps" | "vector"
+  gmapsFocusQuery: null,
   spotMarkersByName: {},
   hotelMarkersByName: {},
   mapBuiltForPlanId: null,
@@ -85,8 +122,8 @@ function renderBookingLinks(links = [], compact = false) {
         .slice(0, compact ? 3 : 5)
         .map(
           (l) => `
-            <a class="book-link ${l.primary ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">
-              ${esc(l.label || l.provider)} ↗
+            <a class="book-link ${l.primary ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" title="${esc(l.url)}">
+              ${l.verified_official ? "✓ " : ""}${esc(l.label || l.provider)} ↗
             </a>
           `
         )
@@ -170,21 +207,184 @@ async function runLiveAvailabilityCheck(itemType, itemObj, liveKey) {
 }
 
 async function init() {
+  populateVehicleDropdown(state.vehicleCatalog);
   try {
     const resp = await fetch("/api/health");
     const info = await resp.json();
     state.agents = info.agents || [];
+    state.apiVersion = info.api_version || null;
+    if (Array.isArray(info.vehicle_catalog) && info.vehicle_catalog.length) {
+      state.vehicleCatalog = info.vehicle_catalog;
+    }
     state.hasEnvApiKey = Boolean(info.has_env_api_key);
     if (info.default_model) {
       state.settings.model = info.default_model;
       $("#modelSelect").value = info.default_model;
     }
+    populateVehicleDropdown(state.vehicleCatalog);
     renderAgentCards();
     updateRuntimeBadge();
+    if (!state.apiVersion && $("#tankLookupStatus")) {
+      $("#tankLookupStatus").innerHTML =
+        `<strong style="color:var(--amber);">Heads-up:</strong> Your local server is running an older session. Press <code>Ctrl+C</code> in your terminal and re-run <code>python3 app.py</code> to activate live Web Tank Lookup &amp; updated links.`;
+    }
   } catch (err) {
     $("#pipelineMeta").textContent = "Could not connect to local backend: " + err.message;
   }
   bindEvents();
+  syncVehicleAndDiningUI();
+}
+
+function populateVehicleDropdown(catalog = []) {
+  const sel = $("#vehicleSelect");
+  if (!sel || !catalog.length) return;
+  const opts = catalog
+    .map(
+      (v) =>
+        `<option value="${esc(v.name)}" ${v.name === state.settings.vehicleName ? "selected" : ""}>${esc(v.name)} · ${esc(v.mpg)} MPG · ${esc(v.tank_gallons)} gal</option>`
+    )
+    .join("");
+  sel.innerHTML =
+    opts + `<option value="__custom__">✏️ Custom Vehicle (Enter Any Model)...</option>`;
+}
+
+function getEffectiveCuisines() {
+  const fromChips = $$("#cuisineChipRow .pref-chip.active").map((b) => b.dataset.cuisine);
+  const extra = ($("#customCuisinesInput")?.value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const merged = [];
+  for (const item of [...fromChips, ...extra]) {
+    if (!merged.some((x) => x.toLowerCase() === item.toLowerCase())) merged.push(item);
+  }
+  return merged.length ? merged : ["Mexican", "Mediterranean"];
+}
+
+function getEffectiveDietary() {
+  const fromChips = $$("#dietaryChipRow .pref-chip.active").map((b) => b.dataset.dietary);
+  const extra = ($("#customDietaryInput")?.value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const merged = [];
+  for (const item of [...fromChips, ...extra]) {
+    if (!merged.some((x) => x.toLowerCase() === item.toLowerCase())) merged.push(item);
+  }
+  return merged.length ? merged : ["Chicken", "Vegetarian (Veg)", "Goat Meat"];
+}
+
+function syncVehicleAndDiningUI() {
+  const vName = state.settings.vehicleName || "BMW X3";
+  const mpg = Number(state.settings.mpg || 30);
+  const tank = Number(state.settings.tankGallons || 17.2);
+  const oct = Number(state.settings.minOctane || 89);
+  const fullRange = Math.round(mpg * tank);
+  const safeRefuel = Math.round(Math.max(160, fullRange * 0.74));
+
+  if ($("#vehicleLabel")) $("#vehicleLabel").textContent = vName;
+  if ($("#mpgLabel")) $("#mpgLabel").textContent = mpg;
+  if ($("#tankLabel")) $("#tankLabel").textContent = tank.toFixed(1);
+  if ($("#octaneLabel")) $("#octaneLabel").textContent = oct;
+  if ($("#tankRangePill")) {
+    $("#tankRangePill").textContent = `~${fullRange} mi tank · refuel ~${safeRefuel} mi`;
+  }
+
+  // Keep Settings Modal synced with Main Form
+  if ($("#modalVehicleNameInput")) $("#modalVehicleNameInput").value = vName;
+  if ($("#mpgInput")) $("#mpgInput").value = mpg;
+  if ($("#modalTankInput")) $("#modalTankInput").value = tank;
+  if ($("#minOctaneSelect")) $("#minOctaneSelect").value = String(oct);
+
+  // Refresh dynamic policy pills
+  const cuisines = getEffectiveCuisines();
+  const dietary = getEffectiveDietary();
+  state.settings.cuisines = cuisines;
+  state.settings.dietaryOptions = dietary;
+  if ($("#policyPills")) {
+    $("#policyPills").innerHTML = `
+      <span class="mini-pill">🚗 ${esc(vName)} (${esc(mpg)} MPG · ${esc(tank.toFixed(1))} gal · Min ${esc(oct)} Oct)</span>
+      <span class="mini-pill">Fuel: Shell → Costco → Walmart → Sam's → Mobil → Exxon (&gt;$${state.settings.maxSpread.toFixed(2)} Override)</span>
+      <span class="mini-pill">🍽 ${esc(cuisines.slice(0, 4).join(" · "))} (${esc(dietary.slice(0, 4).join(" / "))})</span>
+      <span class="mini-pill">Hotels: 3★+ · Heated Pool · Free Parking &amp; Wi-Fi · Day Availability</span>
+    `;
+  }
+}
+
+async function lookupTankCapacityFromWeb(vehicleName, updateMpgAndOctane = false) {
+  const statusEl = $("#tankLookupStatus");
+  const target = (vehicleName || state.settings.vehicleName || "BMW X3").trim();
+  if (!target) return;
+  if (statusEl) {
+    statusEl.innerHTML = `🌐 Looking up tank capacity &amp; specs on the web for <strong>${esc(target)}</strong>...`;
+  }
+  const btn = $("#fetchTankBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/vehicle/specs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        vehicle_name: target,
+        use_live: true,
+        api_key: state.settings.apiKey || undefined,
+        model: state.settings.model,
+      }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const specs = await resp.json();
+    state.settings.vehicleName = specs.vehicle_name || target;
+    if (specs.tank_gallons) {
+      state.settings.tankGallons = Number(specs.tank_gallons);
+      if ($("#tankGallonsInput")) $("#tankGallonsInput").value = state.settings.tankGallons;
+    }
+    if (updateMpgAndOctane) {
+      if (specs.typical_mpg) {
+        state.settings.mpg = Number(specs.typical_mpg);
+        if ($("#mainMpgInput")) $("#mainMpgInput").value = state.settings.mpg;
+      }
+      if (specs.recommended_min_octane) {
+        state.settings.minOctane = Number(specs.recommended_min_octane);
+        if ($("#mainOctaneSelect")) $("#mainOctaneSelect").value = String(state.settings.minOctane);
+      }
+    }
+    syncVehicleAndDiningUI();
+    if (statusEl) {
+      const verifyHtml = (specs.verify_links || [])
+        .map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label)} ↗</a>`)
+        .join(" · ");
+      statusEl.innerHTML = `
+        <strong>${specs.web_fetched ? "✓ Web Verified" : "✓ Catalog Match"} (${esc(specs.source)}):</strong>
+        ${esc(specs.tank_gallons)} gal tank · ~${esc(specs.full_tank_range_miles)} mi range. ${esc(specs.note)}
+        ${verifyHtml ? ` · ${verifyHtml}` : ""}
+      `;
+    }
+  } catch (err) {
+    const localMatch = state.vehicleCatalog.find(
+      (v) => v.name.toLowerCase() === target.toLowerCase() || target.toLowerCase().includes(v.name.toLowerCase())
+    );
+    if (localMatch) {
+      state.settings.tankGallons = Number(localMatch.tank_gallons);
+      if ($("#tankGallonsInput")) $("#tankGallonsInput").value = state.settings.tankGallons;
+      if (updateMpgAndOctane) {
+        state.settings.mpg = Number(localMatch.mpg);
+        state.settings.minOctane = Number(localMatch.min_octane);
+        if ($("#mainMpgInput")) $("#mainMpgInput").value = state.settings.mpg;
+        if ($("#mainOctaneSelect")) $("#mainOctaneSelect").value = String(state.settings.minOctane);
+      }
+      syncVehicleAndDiningUI();
+    }
+    if (statusEl) {
+      const is404 = String(err.message || "").includes("404");
+      const googleUrl = "https://www.google.com/search?q=" + encodeURIComponent(`${target} fuel tank capacity gallons`);
+      const epaUrl = "https://www.fueleconomy.gov/feg/findacar.shtml";
+      statusEl.innerHTML = is404
+        ? `<strong>${localMatch ? `✓ Built-in Spec (${esc(localMatch.tank_gallons)} gal)` : "Restart Needed for Live Web Lookup"}:</strong> Restart <code>python3 app.py</code> in your terminal to enable <code>/api/vehicle/specs</code>, or check <a href="${esc(epaUrl)}" target="_blank" rel="noopener">EPA FuelEconomy.gov ↗</a> · <a href="${esc(googleUrl)}" target="_blank" rel="noopener">Google Specs ↗</a>.`
+        : `Could not reach web specs (${esc(err.message)}). ${localMatch ? `Using verified ${esc(localMatch.tank_gallons)} gal spec — ` : ""}you can edit Tank (gal) &amp; MPG manually or check <a href="${esc(googleUrl)}" target="_blank" rel="noopener">Google Specs ↗</a>.`;
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function updateRuntimeBadge() {
@@ -199,7 +399,7 @@ function updateRuntimeBadge() {
     badge.className = "status-pill status-demo";
     badge.textContent = "Interactive Demo Mode";
   }
-  $("#mpgLabel").textContent = state.settings.mpg;
+  syncVehicleAndDiningUI();
 }
 
 function renderAgentCards(statusMap = {}) {
@@ -275,11 +475,129 @@ function bindEvents() {
     state.settings.apiKey = $("#apiKeyInput").value.trim();
     state.settings.model = $("#modelSelect").value;
     state.settings.forceDemo = $("#forceDemoSelect").value;
+    const modalVeh = ($("#modalVehicleNameInput")?.value || "").trim();
+    if (modalVeh) state.settings.vehicleName = modalVeh;
     state.settings.mpg = parseFloat($("#mpgInput").value) || 30;
+    state.settings.tankGallons = parseFloat($("#modalTankInput")?.value) || 17.2;
     state.settings.minOctane = parseInt($("#minOctaneSelect").value, 10) || 89;
     state.settings.maxSpread = parseFloat($("#maxSpreadInput").value) || 0.20;
+
+    // Reflect modal changes back into Main Form
+    if ($("#mainMpgInput")) $("#mainMpgInput").value = state.settings.mpg;
+    if ($("#tankGallonsInput")) $("#tankGallonsInput").value = state.settings.tankGallons;
+    if ($("#mainOctaneSelect")) $("#mainOctaneSelect").value = String(state.settings.minOctane);
+    const vSel = $("#vehicleSelect");
+    if (vSel) {
+      const hasOpt = Array.from(vSel.options).some((o) => o.value === state.settings.vehicleName);
+      if (hasOpt) {
+        vSel.value = state.settings.vehicleName;
+        $("#customVehicleWrap")?.classList.add("hidden");
+      } else {
+        vSel.value = "__custom__";
+        $("#customVehicleWrap")?.classList.remove("hidden");
+        if ($("#customVehicleInput")) $("#customVehicleInput").value = state.settings.vehicleName;
+      }
+    }
     updateRuntimeBadge();
     $("#settingsModal").classList.add("hidden");
+  });
+
+  // Main form Vehicle Dropdown -> instant MPG/tank/octane prefill + optional web verification
+  $("#vehicleSelect")?.addEventListener("change", (e) => {
+    const val = e.target.value;
+    if (val === "__custom__") {
+      $("#customVehicleWrap")?.classList.remove("hidden");
+      $("#customVehicleInput")?.focus();
+      const typed = ($("#customVehicleInput")?.value || "").trim();
+      if (typed) state.settings.vehicleName = typed;
+      syncVehicleAndDiningUI();
+      return;
+    }
+    $("#customVehicleWrap")?.classList.add("hidden");
+    state.settings.vehicleName = val;
+    const match = state.vehicleCatalog.find((v) => v.name === val);
+    if (match) {
+      state.settings.mpg = Number(match.mpg);
+      state.settings.tankGallons = Number(match.tank_gallons);
+      state.settings.minOctane = Number(match.min_octane);
+      if ($("#mainMpgInput")) $("#mainMpgInput").value = state.settings.mpg;
+      if ($("#tankGallonsInput")) $("#tankGallonsInput").value = state.settings.tankGallons;
+      if ($("#mainOctaneSelect")) $("#mainOctaneSelect").value = String(state.settings.minOctane);
+    }
+    syncVehicleAndDiningUI();
+    lookupTankCapacityFromWeb(val, false);
+  });
+
+  $("#customVehicleInput")?.addEventListener("input", (e) => {
+    const v = e.target.value.trim();
+    state.settings.vehicleName = v || "Custom Vehicle";
+    syncVehicleAndDiningUI();
+  });
+
+  $("#mainMpgInput")?.addEventListener("input", (e) => {
+    const val = parseFloat(e.target.value);
+    if (val >= 5 && val <= 150) {
+      state.settings.mpg = val;
+      syncVehicleAndDiningUI();
+    }
+  });
+
+  $("#tankGallonsInput")?.addEventListener("input", (e) => {
+    const val = parseFloat(e.target.value);
+    if (val >= 5 && val <= 60) {
+      state.settings.tankGallons = val;
+      syncVehicleAndDiningUI();
+    }
+  });
+
+  $("#mainOctaneSelect")?.addEventListener("change", (e) => {
+    state.settings.minOctane = parseInt(e.target.value, 10) || 89;
+    syncVehicleAndDiningUI();
+  });
+
+  $("#fetchTankBtn")?.addEventListener("click", () => {
+    const vSel = $("#vehicleSelect")?.value;
+    const target =
+      vSel === "__custom__"
+        ? ($("#customVehicleInput")?.value || "").trim() || state.settings.vehicleName
+        : vSel || state.settings.vehicleName;
+    lookupTankCapacityFromWeb(target, false);
+  });
+
+  $("#lookupCustomVehicleBtn")?.addEventListener("click", () => {
+    const target = ($("#customVehicleInput")?.value || "").trim();
+    if (!target) {
+      $("#customVehicleInput")?.focus();
+      return;
+    }
+    state.settings.vehicleName = target;
+    lookupTankCapacityFromWeb(target, true);
+  });
+
+  // Main form Cuisine & Dietary toggle chips
+  $$("#cuisineChipRow .pref-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn.classList.toggle("active");
+      syncVehicleAndDiningUI();
+    });
+  });
+  $$("#dietaryChipRow .pref-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn.classList.toggle("active");
+      syncVehicleAndDiningUI();
+    });
+  });
+  $("#customCuisinesInput")?.addEventListener("input", syncVehicleAndDiningUI);
+  $("#customDietaryInput")?.addEventListener("input", syncVehicleAndDiningUI);
+
+  $("#resetPrefsBtn")?.addEventListener("click", () => {
+    const defCuisines = new Set(["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"]);
+    const defDiet = new Set(["Chicken", "Vegetarian (Veg)", "Goat Meat"]);
+    $$("#cuisineChipRow .pref-chip").forEach((b) => b.classList.toggle("active", defCuisines.has(b.dataset.cuisine)));
+    $$("#dietaryChipRow .pref-chip").forEach((b) => b.classList.toggle("active", defDiet.has(b.dataset.dietary)));
+    if ($("#customCuisinesInput")) $("#customCuisinesInput").value = "";
+    if ($("#customDietaryInput")) $("#customDietaryInput").value = "";
+    syncVehicleAndDiningUI();
   });
 
   $("#tripForm").addEventListener("submit", (e) => {
@@ -295,6 +613,16 @@ async function runTripPlanStream() {
   renderAgentCards();
   $("#pipelineMeta").textContent = "Dispatching Wave 1 — Route & Stopover Strategist...";
 
+  const vSel = $("#vehicleSelect")?.value;
+  const activeVehicleName =
+    vSel === "__custom__"
+      ? ($("#customVehicleInput")?.value || "").trim() || state.settings.vehicleName || "Custom Vehicle"
+      : vSel || state.settings.vehicleName || "BMW X3";
+  state.settings.vehicleName = activeVehicleName;
+  state.settings.mpg = parseFloat($("#mainMpgInput")?.value) || state.settings.mpg || 30;
+  state.settings.tankGallons = parseFloat($("#tankGallonsInput")?.value) || state.settings.tankGallons || 17.2;
+  state.settings.minOctane = parseInt($("#mainOctaneSelect")?.value, 10) || state.settings.minOctane || 89;
+
   const payload = {
     mode: state.mode,
     origin: $("#originInput").value.trim(),
@@ -303,9 +631,13 @@ async function runTripPlanStream() {
     days: parseInt($("#daysInput").value, 10) || 4,
     travelers: parseInt($("#travelersInput").value, 10) || 2,
     rooms: parseInt($("#roomsInput").value, 10) || 1,
+    vehicle_name: state.settings.vehicleName,
     mpg: state.settings.mpg,
+    tank_gallons: state.settings.tankGallons,
     min_octane: state.settings.minOctane,
     max_spread: state.settings.maxSpread,
+    cuisines: getEffectiveCuisines(),
+    dietary_options: getEffectiveDietary(),
     api_key: state.settings.apiKey || undefined,
     model: state.settings.model,
     force_demo: state.settings.forceDemo === "demo",
@@ -373,8 +705,11 @@ function handleStreamEvent(eventName, data) {
     if (state.leafletMap) {
       state.leafletMap.remove();
       state.leafletMap = null;
+      state.leafletTileLayer = null;
+      state.activeTileStyle = null;
       state.leafletLayerGroup = null;
     }
+    state.gmapsFocusQuery = null;
     state.mapBuiltForPlanId = Date.now();
     $("#pipelineMeta").textContent = `Completed all 8 agents in ${(data.total_duration_ms / 1000).toFixed(2)}s (${data.runtime_mode}). Customize hotel, scenic route & spots below!`;
     $("#resultsSection").classList.remove("hidden");
@@ -423,6 +758,14 @@ function renderAllTabs(isFreshPlan = false, fitMode = null) {
   const plan = state.lastPlan;
   const cust = state.customization;
   if (!plan || !cust) return;
+
+  const vName = cust.preferences?.vehicle_name || plan.request.vehicle_name || "BMW X3";
+  const prefCuisines = cust.preferences?.cuisines || plan.request.cuisines || ["Mexican", "Mediterranean"];
+  if ($("#fuelTabBtn")) $("#fuelTabBtn").textContent = `${vName} Fuel Plan`;
+  if ($("#diningTabBtn")) {
+    const shortC = prefCuisines.slice(0, 2).join(" / ");
+    $("#diningTabBtn").textContent = `Dining (${shortC}${prefCuisines.length > 2 ? "+" : ""})`;
+  }
 
   renderCustomSummaryStrip(plan, cust);
   renderMapAndCustomizer(plan, cust, isFreshPlan, fitMode);
@@ -475,6 +818,83 @@ function renderCustomSummaryStrip(plan, cust) {
 // Interactive Map & Customizer Tab
 // ---------------------------------------------------------------------------
 
+function buildGoogleMapsPlaceUrl(label, lat, lng, destination = "", address = "") {
+  const cleanLabel = String(label || "").replace(/\s*\([^)]*(?:stopover|detour|lunch|formerly)[^)]*\)\s*/gi, " ").trim();
+  if (address) {
+    const q = cleanLabel && !address.toLowerCase().includes(cleanLabel.toLowerCase())
+      ? `${cleanLabel}, ${address}`
+      : address;
+    return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(q);
+  }
+  if (cleanLabel && destination) {
+    return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(`${cleanLabel}, ${destination}`);
+  }
+  if (lat != null && lng != null) {
+    return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(`${lat},${lng}`);
+  }
+  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(cleanLabel || destination || "");
+}
+
+function buildGoogleMapsDirectionsUrl(plan, cust) {
+  const req = plan.request || {};
+  const origin = req.origin || "";
+  const dest = req.destination || "";
+  const selHotel = cust.selected_hotel;
+  const destTarget = selHotel?.address
+    ? `${selHotel.name}, ${selHotel.address}`
+    : selHotel?.name
+      ? `${selHotel.name}, ${dest}`
+      : dest;
+
+  if (req.mode === "road") {
+    // Clean highway corridor: Origin -> en-route stopovers -> Selected Hotel (no duplicate hotel or local zigzag!)
+    const routeStops = (plan.results?.["route-stopover-agent"]?.stopovers || [])
+      .filter((s) => s.city && s.city.toLowerCase() !== dest.toLowerCase())
+      .map((s) => s.city)
+      .slice(0, 4);
+    const enRouteSpots = (cust.spots || [])
+      .filter((s) => s.selected && s.is_en_route)
+      .map((s) => (s.address ? `${s.name.split("(")[0].trim()}, ${s.address}` : s.city || s.name))
+      .slice(0, 2);
+    const waypoints = [...routeStops, ...enRouteSpots].slice(0, 5);
+    const params = new URLSearchParams({
+      api: "1",
+      origin,
+      destination: destTarget,
+      travelmode: "driving",
+    });
+    if (waypoints.length) params.set("waypoints", waypoints.join("|"));
+    return "https://www.google.com/maps/dir/?" + params.toString();
+  }
+
+  return buildGoogleMapsLocalLoopUrl(plan, cust);
+}
+
+function buildGoogleMapsLocalLoopUrl(plan, cust) {
+  const dest = plan.request?.destination || "";
+  const selHotel = cust.selected_hotel;
+  const startPt = selHotel?.address
+    ? `${selHotel.name}, ${selHotel.address}`
+    : selHotel?.name
+      ? `${selHotel.name}, ${dest}`
+      : dest;
+  const localSpots = (cust.spots || [])
+    .filter((s) => s.selected && !s.is_en_route)
+    .slice(0, 7)
+    .map((s) => {
+      const clean = String(s.name || "").replace(/\s*\([^)]*\)\s*/g, " ").trim();
+      return s.address ? `${clean}, ${s.address}` : `${clean}, ${s.city || dest}`;
+    });
+  const params = new URLSearchParams({
+    api: "1",
+    origin: startPt,
+    destination: localSpots.length ? localSpots[localSpots.length - 1] : startPt,
+    travelmode: "driving",
+  });
+  if (localSpots.length > 1) params.set("waypoints", localSpots.slice(0, -1).join("|"));
+  return "https://www.google.com/maps/dir/?" + params.toString();
+}
+
 function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null) {
   const mapTab = $("#tab-map");
   // Build static outer shell once per plan so Leaflet container isn't destroyed on every click!
@@ -483,7 +903,29 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
       <div class="map-workspace">
         <div class="map-panel">
           <div class="map-toolbar">
-            <div class="layer-toggles">
+            <div class="map-toolbar-row">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <span class="badge badge-green" style="margin:0;">✓ Free Map · No API Key Needed</span>
+                <select id="mapStyleSelect" class="map-style-select" aria-label="Map Provider">
+                  <option value="osm">🗺 Interactive Map (OpenStreetMap)</option>
+                  <option value="gmaps">📍 Google Maps View (No Key)</option>
+                  <option value="carto">✨ Clean Map (CARTO Voyager)</option>
+                  <option value="satellite">🛰 Satellite Imagery (Esri)</option>
+                  <option value="vector">📐 Offline Built-in Vector Map</option>
+                </select>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <button id="fitRouteBtn" class="btn btn-ghost btn-sm" type="button">Fit Full Route</button>
+                <button id="focusDestBtn" class="btn btn-ghost btn-sm" type="button">Focus Hotel &amp; Spots</button>
+                <a id="openGoogleMapsRouteBtn" class="book-link primary" href="#" target="_blank" rel="noopener noreferrer">
+                  🧭 Highway Route (Google Maps) ↗
+                </a>
+                <a id="openGoogleMapsLoopBtn" class="book-link" href="#" target="_blank" rel="noopener noreferrer">
+                  📍 Local Spots Loop ↗
+                </a>
+              </div>
+            </div>
+            <div id="mapLayerRow" class="layer-toggles">
               <label class="layer-toggle"><input type="checkbox" data-layer="route" checked /> Route Line</label>
               <label class="layer-toggle"><input type="checkbox" data-layer="stopovers" checked /> Stopovers</label>
               <label class="layer-toggle"><input type="checkbox" data-layer="fuel" checked /> Fuel Stops</label>
@@ -491,10 +933,6 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
               <label class="layer-toggle"><input type="checkbox" data-layer="spots" checked /> Spots</label>
               <label class="layer-toggle"><input type="checkbox" data-layer="restaurants" checked /> Dining</label>
               <label class="layer-toggle"><input type="checkbox" data-layer="spokes" checked /> Hotel Distance Lines</label>
-            </div>
-            <div style="display:flex;gap:6px;">
-              <button id="fitRouteBtn" class="btn btn-ghost btn-sm" type="button">Fit Full Route</button>
-              <button id="focusDestBtn" class="btn btn-ghost btn-sm" type="button">Focus Hotel &amp; Spots</button>
             </div>
           </div>
           <div id="tripMapCanvas"></div>
@@ -504,13 +942,32 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
             <span><i class="legend-dot" style="background:#059669;"></i>Scenic Spot (On)</span>
             <span><i class="legend-dot" style="background:#0d9488;"></i>Spot (On)</span>
             <span><i class="legend-dot" style="background:#94a3b8;"></i>Spot (Off)</span>
-            <span><i class="legend-dot" style="background:#d97706;"></i>BMW X3 Fuel Stop</span>
-            <span><i class="legend-dot" style="background:#7c3aed;"></i>Chicken/Veg/Goat Dining</span>
+            <span><i class="legend-dot" style="background:#d97706;"></i><span id="mapLegendFuel">Fuel Stop</span></span>
+            <span><i class="legend-dot" style="background:#7c3aed;"></i><span id="mapLegendDining">Curated Dining</span></span>
           </div>
         </div>
         <div id="customizerDock" class="customizer-dock"></div>
       </div>
     `;
+
+    const styleSel = $("#mapStyleSelect");
+    if (styleSel) {
+      styleSel.value = state.mapStyle;
+      styleSel.addEventListener("change", () => {
+        state.mapStyle = styleSel.value;
+        state.gmapsFocusQuery = null;
+        if (state.mapStyle === "gmaps" || state.mapStyle === "vector") {
+          if (state.leafletMap) {
+            state.leafletMap.remove();
+            state.leafletMap = null;
+            state.leafletTileLayer = null;
+            state.activeTileStyle = null;
+            state.leafletLayerGroup = null;
+          }
+        }
+        drawMapOverlays(state.lastPlan, state.customization, true);
+      });
+    }
 
     $$("#tab-map input[data-layer]").forEach((cb) => {
       cb.checked = Boolean(state.mapLayers[cb.dataset.layer]);
@@ -520,9 +977,37 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
       });
     });
 
-    $("#fitRouteBtn").addEventListener("click", () => fitMapToScope("route"));
-    $("#focusDestBtn").addEventListener("click", () => fitMapToScope("destination"));
+    $("#fitRouteBtn").addEventListener("click", () => {
+      if (state.mapStyle === "gmaps") {
+        state.gmapsFocusQuery = null;
+        drawMapOverlays(state.lastPlan, state.customization, false);
+      } else {
+        fitMapToScope("route");
+      }
+    });
+    $("#focusDestBtn").addEventListener("click", () => {
+      if (state.mapStyle === "gmaps") {
+        const h = state.customization?.selected_hotel;
+        const d = state.lastPlan?.request?.destination || "";
+        state.gmapsFocusQuery = h?.name ? `${h.name}, ${d}` : d;
+        drawMapOverlays(state.lastPlan, state.customization, false);
+      } else {
+        fitMapToScope("destination");
+      }
+    });
   }
+
+  const gmapsRouteBtn = $("#openGoogleMapsRouteBtn");
+  if (gmapsRouteBtn) gmapsRouteBtn.href = buildGoogleMapsDirectionsUrl(plan, cust);
+  const gmapsLoopBtn = $("#openGoogleMapsLoopBtn");
+  if (gmapsLoopBtn) gmapsLoopBtn.href = buildGoogleMapsLocalLoopUrl(plan, cust);
+  const layerRow = $("#mapLayerRow");
+  if (layerRow) layerRow.classList.toggle("hidden", state.mapStyle === "gmaps");
+
+  const vName = cust.preferences?.vehicle_name || plan.request.vehicle_name || "BMW X3";
+  const dietaryLbl = (cust.preferences?.dietary_options || plan.request.dietary_options || ["Chicken", "Veg", "Goat"]).slice(0, 3).join("/");
+  if ($("#mapLegendFuel")) $("#mapLegendFuel").textContent = `${vName} Fuel Stop`;
+  if ($("#mapLegendDining")) $("#mapLegendDining").textContent = `${dietaryLbl} Dining`;
 
   renderCustomizerDock(plan, cust);
   drawMapOverlays(plan, cust, isFreshPlan, fitMode);
@@ -638,7 +1123,7 @@ function renderCustomizerDock(plan, cust) {
     <div class="dock-card">
       <div class="dock-head">
         <h3>2. Route &amp; Scenic Option</h3>
-        <span class="xs muted">Updates map polyline, BMW X3 fuel &amp; duration</span>
+        <span class="xs muted">Updates map polyline, vehicle fuel &amp; duration</span>
       </div>
       <div class="choice-list">${routeCardsHtml}</div>
       <div class="xs muted" style="margin-top:10px;font-weight:600;">Trip Pace:</div>
@@ -750,10 +1235,17 @@ function renderCustomizerDock(plan, cust) {
     });
   });
 
-  // Bind Focus Spot on Map
+  // Bind Focus Spot on Map (works in Leaflet AND Google Maps View!)
   $$("#customizerDock [data-focus-spot]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const m = state.spotMarkersByName[btn.dataset.focusSpot];
+      const spotName = btn.dataset.focusSpot;
+      if (state.mapStyle === "gmaps") {
+        const dest = state.lastPlan?.request?.destination || "";
+        state.gmapsFocusQuery = `${spotName}, ${dest}`;
+        drawMapOverlays(state.lastPlan, state.customization, false);
+        return;
+      }
+      const m = state.spotMarkersByName[spotName];
       if (m && state.leafletMap) {
         state.leafletMap.flyTo(m.getLatLng(), 12, { duration: 0.6 });
         m.openPopup();
@@ -772,12 +1264,92 @@ function makeDivIcon(cls, emoji, size = 30) {
   });
 }
 
+const TILE_PROVIDERS = {
+  osm: {
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    maxZoom: 19,
+  },
+  carto: {
+    url: "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+    attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+    maxZoom: 18,
+  },
+  satellite: {
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics',
+    maxZoom: 18,
+  },
+};
+
+function renderGoogleMapsEmbed(container, plan, cust) {
+  const req = plan.request || {};
+  const origin = req.origin || "";
+  const dest = req.destination || "";
+  const selHotel = cust.selected_hotel;
+  const focus = state.gmapsFocusQuery;
+
+  let embedSrc = "";
+  let label = "";
+  if (focus) {
+    embedSrc = `https://maps.google.com/maps?q=${encodeURIComponent(focus)}&z=13&ie=UTF8&iwloc=&output=embed`;
+    label = `Focused on: ${focus}`;
+  } else if (req.mode === "road" && origin && dest) {
+    embedSrc = `https://maps.google.com/maps?saddr=${encodeURIComponent(origin)}&daddr=${encodeURIComponent(dest)}&ie=UTF8&output=embed`;
+    label = `Google Maps Driving Route: ${origin} → ${dest}`;
+  } else {
+    const q = selHotel?.name ? `${selHotel.name}, ${dest}` : dest;
+    embedSrc = `https://maps.google.com/maps?q=${encodeURIComponent(q)}&z=11&ie=UTF8&iwloc=&output=embed`;
+    label = `Google Maps Destination View: ${q}`;
+  }
+
+  container.innerHTML = `
+    <div class="gmaps-embed-wrap">
+      <div class="gmaps-embed-bar">
+        <span><strong>📍 ${esc(label)}</strong> (Keyless Google Maps Embed)</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="chip-btn" id="gmapsShowRouteBtn" style="padding:3px 9px;font-size:0.72rem;">Show Full Route</button>
+          ${selHotel ? `<button type="button" class="chip-btn" id="gmapsShowHotelBtn" style="padding:3px 9px;font-size:0.72rem;">Show ${esc(selHotel.name)}</button>` : ""}
+          <button type="button" class="chip-btn" id="gmapsBackToPinsBtn" style="padding:3px 9px;font-size:0.72rem;">Switch to Interactive Pins</button>
+        </div>
+      </div>
+      <iframe
+        class="gmaps-embed-frame"
+        src="${esc(embedSrc)}"
+        loading="lazy"
+        referrerpolicy="no-referrer-when-downgrade"
+        title="Google Maps View"
+      ></iframe>
+    </div>
+  `;
+
+  $("#gmapsShowRouteBtn")?.addEventListener("click", () => {
+    state.gmapsFocusQuery = null;
+    renderGoogleMapsEmbed(container, plan, cust);
+  });
+  $("#gmapsShowHotelBtn")?.addEventListener("click", () => {
+    state.gmapsFocusQuery = `${selHotel.name}, ${dest}`;
+    renderGoogleMapsEmbed(container, plan, cust);
+  });
+  $("#gmapsBackToPinsBtn")?.addEventListener("click", () => {
+    state.mapStyle = "osm";
+    if ($("#mapStyleSelect")) $("#mapStyleSelect").value = "osm";
+    $("#mapLayerRow")?.classList.remove("hidden");
+    drawMapOverlays(plan, cust, true);
+  });
+}
+
 function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
   const container = document.getElementById("tripMapCanvas");
   if (!container) return;
 
-  // Fallback to crisp interactive SVG map if Leaflet CDN is unavailable (offline use)
-  if (typeof window.L === "undefined") {
+  if (state.mapStyle === "gmaps") {
+    renderGoogleMapsEmbed(container, plan, cust);
+    return;
+  }
+
+  // Fallback to crisp interactive SVG map if user chose Offline Vector OR Leaflet CDN is unavailable
+  if (state.mapStyle === "vector" || typeof window.L === "undefined") {
     renderOfflineSvgMap(container, plan, cust);
     return;
   }
@@ -785,11 +1357,32 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
   if (!state.leafletMap) {
     container.innerHTML = "";
     state.leafletMap = window.L.map(container, { zoomControl: true, scrollWheelZoom: true });
-    window.L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-      attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-      maxZoom: 18,
-    }).addTo(state.leafletMap);
     state.leafletLayerGroup = window.L.layerGroup().addTo(state.leafletMap);
+  }
+
+  // Apply chosen zero-key tile layer only when map style changes (prevents tile flicker on clicks!)
+  const provider = TILE_PROVIDERS[state.mapStyle] || TILE_PROVIDERS.osm;
+  if (!state.leafletTileLayer || state.activeTileStyle !== state.mapStyle) {
+    if (state.leafletTileLayer) {
+      state.leafletMap.removeLayer(state.leafletTileLayer);
+    }
+    let tileErrors = 0;
+    const desiredStyle = state.mapStyle;
+    state.leafletTileLayer = window.L.tileLayer(provider.url, {
+      attribution: provider.attribution,
+      maxZoom: provider.maxZoom,
+    });
+    state.leafletTileLayer.on("tileerror", () => {
+      tileErrors += 1;
+      if (tileErrors === 4 && state.mapStyle === desiredStyle) {
+        const nextFallback = desiredStyle === "osm" ? "carto" : "vector";
+        state.mapStyle = nextFallback;
+        if ($("#mapStyleSelect")) $("#mapStyleSelect").value = nextFallback;
+        drawMapOverlays(state.lastPlan, state.customization, false);
+      }
+    });
+    state.leafletTileLayer.addTo(state.leafletMap);
+    state.activeTileStyle = state.mapStyle;
   }
 
   const group = state.leafletLayerGroup;
@@ -802,6 +1395,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
   const hotels = plan.results["hotel-scout-agent"]?.hotels || [];
   const activeOpt = cust.active_route_option || {};
   const selHotel = cust.selected_hotel;
+  const destCity = plan.request?.destination || "";
 
   // 1. Route Polylines (draw non-active options faintly so user can visually compare Fastest vs Scenic!)
   if (state.mapLayers.route) {
@@ -843,6 +1437,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
             <h4>Stop #${esc(st.order)}: ${esc(st.city)}</h4>
             <p><strong>${esc(st.stop_type)}</strong> · ${esc(st.cumulative_miles)} mi · ${esc(st.cumulative_hours)}h</p>
             <p>${esc(st.why)}</p>
+            <a class="book-link" style="margin-top:4px;" href="${esc(buildGoogleMapsPlaceUrl(st.city, st.lat, st.lng))}" target="_blank" rel="noopener noreferrer">📍 Open in Google Maps ↗</a>
           </div>
         `)
         .addTo(group);
@@ -862,6 +1457,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
             <h4>⛽ ${esc(sel.brand)} (${esc(sel.octane)} Oct · ${money(sel.price_per_gal)}/gal)</h4>
             <p>${esc(sel.name)} · ${esc(sel.address || sel.location)}</p>
             <p>${esc(fs.reason)}</p>
+            <a class="book-link" style="margin-top:4px;" href="${esc(buildGoogleMapsPlaceUrl(sel.name, lat, lng, sel.location, sel.address))}" target="_blank" rel="noopener noreferrer">📍 Navigate in Google Maps ↗</a>
           </div>
         `)
         .addTo(group);
@@ -879,6 +1475,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
             <h4>${esc(r.name)} ${r.effective_rating ? `(${esc(r.effective_rating)}★)` : ""}</h4>
             <p><strong>${esc(r.cuisine)}</strong> · ${esc(dist)}</p>
             <p><b>Chicken:</b> ${esc(r.chicken_pick)}<br/><b>Veg:</b> ${esc(r.veg_pick)}<br/><b>Goat:</b> ${esc(r.goat_pick)}</p>
+            <a class="book-link" style="margin-top:4px;" href="${esc(buildGoogleMapsPlaceUrl(r.name, r.lat, r.lng, r.city || destCity, r.address))}" target="_blank" rel="noopener noreferrer">📍 Google Maps ↗</a>
           </div>
         `)
         .addTo(group);
@@ -907,6 +1504,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
               ${sp.selected ? "✕ Remove from Itinerary" : "+ Add Spot to Itinerary"}
             </button>
             ${primaryBook ? `<a class="book-link primary" style="margin-top:6px;width:100%;justify-content:center;" href="${esc(primaryBook.url)}" target="_blank" rel="noopener noreferrer">${esc(primaryBook.label)} ↗</a>` : ""}
+            <a class="book-link" style="margin-top:5px;width:100%;justify-content:center;" href="${esc(buildGoogleMapsPlaceUrl(sp.name, sp.lat, sp.lng, sp.city || destCity, sp.address))}" target="_blank" rel="noopener noreferrer">📍 Open in Google Maps ↗</a>
           </div>
         `)
         .addTo(group);
@@ -934,6 +1532,7 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
               ${isAct ? "✓ Active Base Hotel" : "Set as My Base Hotel"}
             </button>
             ${hBook ? `<a class="book-link primary" style="margin-top:6px;width:100%;justify-content:center;" href="${esc(hBook.url)}" target="_blank" rel="noopener noreferrer">${esc(hBook.label)} ↗</a>` : ""}
+            <a class="book-link" style="margin-top:5px;width:100%;justify-content:center;" href="${esc(buildGoogleMapsPlaceUrl(h.name, h.lat, h.lng, destCity, h.address))}" target="_blank" rel="noopener noreferrer">📍 Open in Google Maps ↗</a>
           </div>
         `)
         .addTo(group);
@@ -1062,9 +1661,9 @@ function renderOverview(plan, cust) {
         <div class="kpi-sub">For ${esc(cust.selections.selected_spot_count)} spots &amp; ${esc(cust.active_route_option?.name)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">${req.mode === "road" ? "BMW X3 Fuel Estimate" : "Flight + Local Transport"}</div>
+        <div class="kpi-label">${req.mode === "road" ? `${esc(req.vehicle_name || "Vehicle")} Fuel Estimate` : "Flight + Local Transport"}</div>
         <div class="kpi-value">${req.mode === "road" ? money(fuelBud.estimated_fuel_cost) : money(reqBud.items?.transportation)}</div>
-        <div class="kpi-sub">${req.mode === "road" ? `${fuelBud.total_miles || 0} mi · ${fuelBud.gallons_needed || 0} gal @ ${money(fuelBud.average_price_per_gal)}/gal` : `${route.one_way_flight_hours || 0}h flight · ${route.primary_corridor || ""}`}</div>
+        <div class="kpi-sub">${req.mode === "road" ? `${fuelBud.total_miles || 0} mi · ${fuelBud.gallons_needed || 0} gal (${fuelBud.mpg || req.mpg} MPG) @ ${money(fuelBud.average_price_per_gal)}/gal` : `${route.one_way_flight_hours || 0}h flight · ${route.primary_corridor || ""}`}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Selected 3★+ Hotel</div>
@@ -1094,7 +1693,7 @@ function renderOverview(plan, cust) {
         </p>
       </div>
       <div class="card">
-        <h3>Road (BMW X3) vs. Flight Cost Comparison</h3>
+        <h3>Road (${esc(req.vehicle_name || "Vehicle")}) vs. Flight Cost Comparison</h3>
         <p class="small">
           <strong>${esc((modeCmp.primary_mode || "").toUpperCase())}:</strong> ${money(reqBud.total_expected)}
           &nbsp;vs.&nbsp;
@@ -1186,6 +1785,8 @@ function renderRouteWeather(plan, cust) {
 function renderFuel(plan, cust) {
   const fuel = plan.results["fuel-optimizer-agent"] || {};
   const fb = cust.fuel_budget || fuel.fuel_budget || {};
+  const vName = cust.preferences?.vehicle_name || plan.request.vehicle_name || "BMW X3";
+  const minOct = cust.preferences?.min_octane || plan.request.min_octane || 89;
 
   const stopCards = (fuel.stops || [])
     .map((st) => {
@@ -1198,7 +1799,7 @@ function renderFuel(plan, cust) {
             <td>${esc(a.name)}</td>
             <td><strong>${esc(a.octane)} oct</strong></td>
             <td>${money(a.price_per_gal)}/gal</td>
-            <td>${a.delta_vs_cheapest === 0 ? '<span class="badge badge-green">Cheapest >=89</span>' : `+${money(a.delta_vs_cheapest)}`}</td>
+            <td>${a.delta_vs_cheapest === 0 ? `<span class="badge badge-green">Cheapest &gt;=${esc(minOct)}</span>` : `+${money(a.delta_vs_cheapest)}`}</td>
             <td>${a.within_spread ? '<span class="badge badge-blue">Within $0.20</span>' : '<span class="badge badge-red">&gt;$0.20 Over</span>'}</td>
           </tr>
         `)
@@ -1239,7 +1840,7 @@ function renderFuel(plan, cust) {
   $("#tab-fuel").innerHTML = `
     <div class="banner banner-info">
       <div>
-        <strong>BMW X3 Fuel Arbitrage Policy (Updated for ${esc(cust.active_route_option?.name)} &amp; ${esc(cust.selections.selected_spot_count)} Selected Spots)</strong>
+        <strong>${esc(vName)} Fuel Arbitrage Policy (Updated for ${esc(cust.active_route_option?.name)} &amp; ${esc(cust.selections.selected_spot_count)} Selected Spots)</strong>
         <div class="small">${esc(fuel.policy_summary)}</div>
       </div>
     </div>
@@ -1253,12 +1854,12 @@ function renderFuel(plan, cust) {
       <div class="kpi-card">
         <div class="kpi-label">Fuel Needed (${esc(fb.mpg)} MPG)</div>
         <div class="kpi-value">${esc(fb.gallons_needed)} gal</div>
-        <div class="kpi-sub">Tank: ${esc(fb.tank_gallons)} gal (~${esc(fb.full_tank_range_miles)} mi range)</div>
+        <div class="kpi-sub">Tank: ${esc(fb.tank_gallons)} gal (~${esc(fb.full_tank_range_miles)} mi range · refuel ~${esc(fb.safe_refuel_interval_miles)} mi)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Weighted Avg Price</div>
         <div class="kpi-value">${money(fb.average_price_per_gal)}/gal</div>
-        <div class="kpi-sub">All stops verified &gt;=89 octane</div>
+        <div class="kpi-sub">All stops verified &gt;=${esc(minOct)} octane</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Estimated Fuel Budget</div>
@@ -1270,7 +1871,7 @@ function renderFuel(plan, cust) {
     ${stopCards}
 
     <div class="card">
-      <h3>Interactive BMW X3 Fuel Arbitrage Tester</h3>
+      <h3>Interactive ${esc(vName)} Fuel Arbitrage Tester</h3>
       <p class="small muted">Edit pump prices at any exit to test the Shell &gt; Costco &gt; Walmart &gt; Sam's &gt; Mobil &gt; Exxon + &gt;$0.20/gal override engine live.</p>
       <div class="sandbox-grid">
         <label class="field"><span>Shell 93 (Top Tier) $/gal</span><input id="sbShell93" type="number" step="0.01" value="3.89" /></label>
@@ -1335,7 +1936,7 @@ function renderHotels(plan, cust) {
                 <span class="badge badge-amber">${esc(h.star_rating)}★</span>
                 ${isAct ? '<span class="badge badge-green">✓ Active Base Hotel</span>' : ""}
               </h3>
-              <p class="small muted">${esc(h.location)} · Est. <strong>${money(h.nightly_rate)}/night</strong> (+${Math.round((h.tax_rate || 0.14) * 100)}% tax) · ${esc(h.best_for || "")}</p>
+              <p class="small muted">${esc(h.address || h.location)} · Est. <strong>${money(h.nightly_rate)}/night</strong> (+${Math.round((h.tax_rate || 0.14) * 100)}% tax) · ${esc(h.best_for || "")}</p>
             </div>
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
               <button class="btn ${isAct ? "btn-ghost" : "btn-primary"} btn-sm" type="button" data-pick-hotel="${esc(h.name)}">
@@ -1396,11 +1997,23 @@ function renderDining(plan, cust) {
   const restaurants = cust.restaurants || (plan.results["restaurant-dining-agent"]?.restaurants) || [];
   const reviewRests = (plan.results["review-aggregator-agent"] || {}).restaurants || [];
   const hotelName = cust.selections.selected_hotel_name || "Selected Hotel";
+  const prefDietary = cust.preferences?.dietary_options || plan.request.dietary_options || ["Chicken", "Vegetarian (Veg)", "Goat Meat"];
+  const dietaryLow = prefDietary.map((d) => d.toLowerCase());
+  const wantsSeafood = dietaryLow.some((d) => d.includes("seafood"));
 
-  const groups = ["All", "Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"];
+  const seenGroups = [];
+  restaurants.forEach((r) => {
+    const g = r.cuisine_group || "Other";
+    if (!seenGroups.includes(g)) seenGroups.push(g);
+  });
+  const groups = ["All", ...seenGroups];
+  if (state.activeCuisineFilter !== "All" && !seenGroups.includes(state.activeCuisineFilter)) {
+    state.activeCuisineFilter = "All";
+  }
+
   const filterBtns = groups
     .map((g) => {
-      const count = g === "All" ? restaurants.length : restaurants.filter((r) => r.cuisine_group === g).length;
+      const count = g === "All" ? restaurants.length : restaurants.filter((r) => (r.cuisine_group || "Other") === g).length;
       if (g !== "All" && count === 0) return "";
       const active = state.activeCuisineFilter === g ? "active" : "";
       return `<button type="button" class="chip-btn ${active}" data-cuisine-filter="${esc(g)}">${esc(g)} (${count})</button>`;
@@ -1410,7 +2023,7 @@ function renderDining(plan, cust) {
   const visible =
     state.activeCuisineFilter === "All"
       ? restaurants
-      : restaurants.filter((r) => r.cuisine_group === state.activeCuisineFilter);
+      : restaurants.filter((r) => (r.cuisine_group || "Other") === state.activeCuisineFilter);
 
   const cards = visible
     .map((r) => {
@@ -1418,6 +2031,13 @@ function renderDining(plan, cust) {
       const distBadge = r.distance_from_hotel_miles != null && !r.is_stopover
         ? `<span class="badge badge-green">${esc(r.distance_from_hotel_miles)} mi (~${esc(r.drive_minutes_from_hotel)} min from ${esc(hotelName)})</span>`
         : "";
+      const dishBoxes = [
+        `<div class="dish-box dish-chicken"><strong>Chicken Option</strong>${esc(r.chicken_pick)}</div>`,
+        `<div class="dish-box dish-veg"><strong>Vegetarian (Veg) Option</strong>${esc(r.veg_pick)}</div>`,
+        wantsSeafood && r.seafood_pick
+          ? `<div class="dish-box dish-seafood"><strong>Seafood Option</strong>${esc(r.seafood_pick)}</div>`
+          : `<div class="dish-box dish-goat"><strong>Goat / Signature Meat</strong>${esc(r.goat_pick)}</div>`,
+      ];
       return `
         <div class="dining-card">
           <div class="card-head-row">
@@ -1428,7 +2048,7 @@ function renderDining(plan, cust) {
                 <span class="badge badge-blue">${esc(r.price_tier || "$$")}</span>
                 ${distBadge}
               </h3>
-              <p class="small muted">${esc(r.cuisine)} · ${esc(r.location)} · Est. ${money(r.avg_per_person || 26)}/person · ${esc(r.ambiance || "")}</p>
+              <p class="small muted">${esc(r.cuisine)} · ${esc(r.address || r.location)}${r.phone ? ` · 📞 ${esc(r.phone)}` : ""} · Est. ${money(r.avg_per_person || 26)}/person · ${esc(r.ambiance || "")}</p>
             </div>
             ${audit ? `
               <div class="rating-pill">
@@ -1442,11 +2062,7 @@ function renderDining(plan, cust) {
               <strong>💬 User Feedback:</strong> ${esc(r.user_feedback_summary)}
             </div>
           ` : ""}
-          <div class="dish-grid">
-            <div class="dish-box dish-chicken"><strong>Chicken Option</strong>${esc(r.chicken_pick)}</div>
-            <div class="dish-box dish-veg"><strong>Vegetarian (Veg) Option</strong>${esc(r.veg_pick)}</div>
-            <div class="dish-box dish-goat"><strong>Goat Meat Option</strong>${esc(r.goat_pick)}</div>
-          </div>
+          <div class="dish-grid">${dishBoxes.join("")}</div>
           ${renderBookingLinks(r.booking_links)}
           ${audit ? `
             <div style="margin-top:8px;">
@@ -1461,7 +2077,7 @@ function renderDining(plan, cust) {
 
   $("#tab-dining").innerHTML = `
     <div class="cuisine-filter-bar">
-      <span class="small" style="font-weight:700;">Filter by Cuisine (User-Feedback Curated):</span>
+      <span class="small" style="font-weight:700;">Filter by Cuisine (Matching: ${esc(prefDietary.join(", "))}):</span>
       ${filterBtns}
     </div>
     ${cards || `<div class="card"><p class="muted">No restaurants match this filter.</p></div>`}
@@ -1591,15 +2207,19 @@ function renderBudgetAndTools(plan, cust) {
     `;
   };
 
+  const vName = cust.preferences?.vehicle_name || plan.request.vehicle_name || "BMW X3";
+  const vMpg = cust.preferences?.mpg || plan.request.mpg || 30;
+  const dietLabel = (cust.preferences?.dietary_options || plan.request.dietary_options || ["Chicken", "Veg", "Goat"]).slice(0, 3).join("/");
+
   $("#tab-budget").innerHTML = `
     <div class="grid-2">
       <div class="card">
         <h3>Customized Itemized Cost Breakdown (${esc(rb.days)}d / ${esc(rb.nights)}n · ${esc(rb.travelers)} pax)</h3>
         <p class="xs muted">Reflects <b>${esc(cust.selections.selected_hotel_name)}</b>, <b>${esc(cust.active_route_option?.name)}</b>, and <b>${esc(cust.selections.selected_spot_count)} selected spots</b>.</p>
         <div style="margin-top:14px;">
-          ${bar("Transportation (" + (rb.mode === "road" ? "BMW X3 30 MPG Fuel + Tolls" : "Flights + Rental/Transfers") + ")", items.transportation)}
+          ${bar("Transportation (" + (rb.mode === "road" ? `${vName} ${vMpg} MPG Fuel + Tolls` : "Flights + Rental/Transfers") + ")", items.transportation)}
           ${bar("3★+ Lodging (incl. Taxes, $0 Parking)", items.lodging)}
-          ${bar("Dining (Chicken/Veg/Goat, Breakfast Adjusted)", items.dining)}
+          ${bar(`Dining (${dietLabel}, Breakfast Adjusted)`, items.dining)}
           ${bar("Selected Spot Tickets & Passes", items.attractions)}
           ${bar("Contingency Buffer (10%)", items.contingency_10pct)}
         </div>
