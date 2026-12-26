@@ -56,6 +56,15 @@ const state = {
   activeCuisineFilter: "All",
   inspectedSpotName: null,
   liveAvailabilityCache: {},
+  nearbyExplorer: {
+    selectedCity: null,
+    selectedTypes: ["museums", "scenic_drives", "heritage"],
+    loading: false,
+    error: null,
+    sourceNote: null,
+    discoveredSpots: [],
+    checkedDiscoveredIds: [],
+  },
   mapLayers: {
     route: true,
     stopovers: true,
@@ -224,9 +233,9 @@ async function init() {
     populateVehicleDropdown(state.vehicleCatalog);
     renderAgentCards();
     updateRuntimeBadge();
-    if (!state.apiVersion && $("#tankLookupStatus")) {
+    if (state.apiVersion !== "2.3" && $("#tankLookupStatus")) {
       $("#tankLookupStatus").innerHTML =
-        `<strong style="color:var(--amber);">Heads-up:</strong> Your local server is running an older session. Press <code>Ctrl+C</code> in your terminal and re-run <code>python3 app.py</code> to activate live Web Tank Lookup &amp; updated links.`;
+        `<strong style="color:var(--amber);">Heads-up:</strong> Your local server is running an older session. Press <code>Ctrl+C</code> in your terminal and re-run <code>python3 app.py</code> to activate Nearby-City Spots, Send-to-Phone Maps Links &amp; Web Tank Lookup.`;
     }
   } catch (err) {
     $("#pipelineMeta").textContent = "Could not connect to local backend: " + err.message;
@@ -696,6 +705,15 @@ function handleStreamEvent(eventName, data) {
     state.customization = data.customization || null;
     state.liveAvailabilityCache = {};
     state.activeCuisineFilter = "All";
+    state.nearbyExplorer = {
+      selectedCity: null,
+      selectedTypes: ["museums", "scenic_drives", "heritage"],
+      loading: false,
+      error: null,
+      sourceNote: null,
+      discoveredSpots: [],
+      checkedDiscoveredIds: [],
+    };
     if (state.customization?.selections) {
       state.selections = { ...state.customization.selections };
       const firstSelSpot = (state.customization.spots || []).find((s) => s.selected);
@@ -895,56 +913,335 @@ function buildGoogleMapsLocalLoopUrl(plan, cust) {
   return "https://www.google.com/maps/dir/?" + params.toString();
 }
 
+function copyTextWithFeedback(text, btnEl, defaultLabel) {
+  const onDone = () => {
+    if (!btnEl) return;
+    btnEl.classList.add("btn-copy-ok");
+    btnEl.textContent = "✓ Copied!";
+    setTimeout(() => {
+      btnEl.classList.remove("btn-copy-ok");
+      btnEl.textContent = defaultLabel;
+    }, 1800);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(onDone).catch(() => {
+      fallbackCopyText(text);
+      onDone();
+    });
+  } else {
+    fallbackCopyText(text);
+    onDone();
+  }
+}
+
+function fallbackCopyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (_) {}
+  document.body.removeChild(ta);
+}
+
+function buildFallbackNavigationLinks(plan, cust) {
+  const req = plan.request || {};
+  const origin = req.origin || "Origin";
+  const dest = req.destination || "Destination";
+  const selHotel = cust.selected_hotel;
+  const hotelName = selHotel?.name || dest;
+  const outboundUrl = buildGoogleMapsDirectionsUrl(plan, cust);
+  const localUrl = buildGoogleMapsLocalLoopUrl(plan, cust);
+  const returnUrl =
+    "https://www.google.com/maps/dir/?" +
+    new URLSearchParams({
+      api: "1",
+      origin: selHotel?.address ? `${hotelName}, ${selHotel.address}` : `${hotelName}, ${dest}`,
+      destination: origin,
+      travelmode: "driving",
+    }).toString();
+
+  const outbound = {
+    leg_id: "outbound",
+    day: 1,
+    date_label: req.start_date || "Day 1",
+    leg_type: "outbound",
+    title: `Outbound: ${origin} → ${hotelName}`,
+    subtitle: "Source to Destination",
+    stops: [origin, hotelName],
+    google_maps_url: outboundUrl,
+    share_text: `Day 1 Outbound: ${origin} → ${hotelName}\n${outboundUrl}`,
+  };
+  const day2 = {
+    leg_id: "day-2",
+    day: 2,
+    date_label: "Explore Days",
+    leg_type: "day_itinerary",
+    title: `Destination Spots Loop from ${hotelName}`,
+    subtitle: "Selected spots route",
+    stops: [hotelName, dest, hotelName],
+    google_maps_url: localUrl,
+    share_text: `Destination Loop from ${hotelName}\n${localUrl}`,
+  };
+  const ret = {
+    leg_id: "return",
+    day: req.days || 4,
+    date_label: `Day ${req.days || 4}`,
+    leg_type: "return",
+    title: `Return Trip: ${hotelName} → ${origin}`,
+    subtitle: "Destination back to Source",
+    stops: [hotelName, origin],
+    google_maps_url: returnUrl,
+    share_text: `Return Trip: ${hotelName} → ${origin}\n${returnUrl}`,
+  };
+  return {
+    outbound,
+    daily_itineraries: [day2],
+    return_trip: ret,
+    all_legs: [outbound, day2, ret],
+    combined_phone_pack_text: [outbound.share_text, day2.share_text, ret.share_text].join("\n\n"),
+  };
+}
+
+function renderPhoneNavigationPanel(plan, cust) {
+  const host = document.getElementById("phoneNavLinksPanel");
+  if (!host) return;
+  const nav = cust.navigation_links || buildFallbackNavigationLinks(plan, cust);
+  const allLegs = nav.all_legs || [];
+  const outbound = nav.outbound;
+  const daily = nav.daily_itineraries || [];
+  const ret = nav.return_trip;
+  const packText = nav.combined_phone_pack_text || allLegs.map((l) => l.share_text).join("\n\n");
+  const canWebShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+
+  const renderLegCard = (leg, cls, badgeText, badgeCls) => {
+    if (!leg) return "";
+    const smsHref = "sms:?&body=" + encodeURIComponent(leg.share_text || leg.google_maps_url);
+    const mailHref =
+      "mailto:?subject=" +
+      encodeURIComponent(`Google Maps Route — ${leg.title}`) +
+      "&body=" +
+      encodeURIComponent(leg.share_text || leg.google_maps_url);
+    return `
+      <div class="phone-leg-card ${cls}">
+        <div class="phone-leg-top">
+          <div>
+            <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+            ${leg.nearby_city ? `<span class="badge badge-purple">🏙 Nearby City: ${esc(leg.nearby_city)}</span>` : ""}
+            <span class="xs muted">${esc(leg.date_label || "")}</span>
+            <div class="phone-leg-title">${esc(leg.title)}</div>
+            <div class="xs muted">${esc(leg.subtitle || "")}</div>
+          </div>
+        </div>
+        <div class="phone-leg-stops">
+          <strong>Route Stops:</strong> ${(leg.stops || []).map(esc).join(" → ")}
+        </div>
+        <div class="phone-leg-btns">
+          <a class="book-link primary" href="${esc(leg.google_maps_url)}" target="_blank" rel="noopener noreferrer">
+            📍 Open in Google Maps ↗
+          </a>
+          <button type="button" class="btn btn-ghost btn-sm" data-copy-leg-url="${esc(leg.leg_id)}">
+            📋 Copy Link
+          </button>
+          <a class="book-link" href="${esc(smsHref)}">💬 Text to Phone</a>
+          <a class="book-link" href="${esc(mailHref)}">✉️ Email</a>
+          ${canWebShare ? `<button type="button" class="btn btn-ghost btn-sm" data-share-leg="${esc(leg.leg_id)}">📤 Share</button>` : ""}
+        </div>
+      </div>
+    `;
+  };
+
+  const mailAllHref =
+    "mailto:?subject=" +
+    encodeURIComponent(`Trip Google Maps Links: ${plan.request?.origin} ↔ ${plan.request?.destination}`) +
+    "&body=" +
+    encodeURIComponent(packText);
+  const smsAllHref = "sms:?&body=" + encodeURIComponent(packText);
+
+  host.innerHTML = `
+    <div class="phone-nav-card">
+      <div class="phone-nav-head">
+        <div>
+          <h3>📱 Send Google Maps Links to Your Phone</h3>
+          <p class="xs muted" style="margin-top:2px;">
+            Separate ready-to-navigate links for <strong>Source → Destination</strong>, <strong>each stay day's itinerary</strong>, and your <strong>Return Trip</strong> — updated live with your hotel, scenic route &amp; nearby-city spots.
+          </p>
+        </div>
+        <div class="phone-nav-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="copyAllPhoneLinksBtn">📋 Copy All Trip Links</button>
+          <a class="book-link" href="${esc(smsAllHref)}">💬 Text All</a>
+          <a class="book-link" href="${esc(mailAllHref)}">✉️ Email All</a>
+        </div>
+      </div>
+
+      <div class="phone-leg-list">
+        ${renderLegCard(outbound, "leg-outbound", "🚗 Outbound · Day 1 (Source → Dest)", "badge-blue")}
+        ${daily
+          .map((dLeg) =>
+            renderLegCard(dLeg, "leg-day", `🗺 Day ${dLeg.day} Itinerary`, "badge-green")
+          )
+          .join("")}
+        ${renderLegCard(ret, "leg-return", `🏠 Return Trip · Day ${ret?.day || ""} (Dest → Source)`, "badge-purple")}
+      </div>
+    </div>
+  `;
+
+  const legById = Object.fromEntries(allLegs.map((l) => [l.leg_id, l]));
+  $("#copyAllPhoneLinksBtn")?.addEventListener("click", (e) => {
+    copyTextWithFeedback(packText, e.currentTarget, "📋 Copy All Trip Links");
+  });
+  $$("#phoneNavLinksPanel [data-copy-leg-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const leg = legById[btn.dataset.copyLegUrl];
+      if (leg) copyTextWithFeedback(leg.google_maps_url, btn, "📋 Copy Link");
+    });
+  });
+  $$("#phoneNavLinksPanel [data-share-leg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const leg = legById[btn.dataset.shareLeg];
+      if (leg && navigator.share) {
+        navigator.share({ title: leg.title, text: leg.share_text, url: leg.google_maps_url }).catch(() => {});
+      }
+    });
+  });
+}
+
+async function discoverNearbyCitySpotsAction() {
+  const exp = state.nearbyExplorer;
+  const city = (exp.selectedCity || "").trim();
+  if (!city) return;
+  const types = exp.selectedTypes.length ? exp.selectedTypes : ["museums", "scenic_drives", "heritage"];
+  exp.loading = true;
+  exp.error = null;
+  exp.sourceNote = null;
+  renderCustomizerDock(state.lastPlan, state.customization);
+
+  try {
+    const dest = state.lastPlan?.request?.destination || "";
+    const destCoords = state.lastPlan?.results?.["route-stopover-agent"]?.destination_coords || null;
+    const isLive =
+      state.settings.forceDemo !== "demo" &&
+      (Boolean(state.settings.apiKey.trim()) || state.hasEnvApiKey);
+    const resp = await fetch("/api/nearby-spots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        nearby_city: city,
+        spot_types: types,
+        destination: dest,
+        dest_coords: destCoords,
+        use_live: isLive,
+        api_key: state.settings.apiKey || undefined,
+        model: state.settings.model,
+      }),
+    });
+    if (!resp.ok) {
+      if (resp.status === 404) {
+        throw new Error("Restart your local python3 app.py server to activate /api/nearby-spots (v2.3).");
+      }
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    exp.discoveredSpots = data.spots || [];
+    exp.checkedDiscoveredIds = exp.discoveredSpots.map((s) => s.name);
+    exp.sourceNote = `${data.source || "Verified"}${data.note ? ` · ${data.note}` : ""}`;
+  } catch (err) {
+    exp.error = err.message || "Could not fetch nearby city spots.";
+    exp.discoveredSpots = [];
+  } finally {
+    exp.loading = false;
+    renderCustomizerDock(state.lastPlan, state.customization);
+  }
+}
+
+async function addDiscoveredNearbySpotsToTrip() {
+  const exp = state.nearbyExplorer;
+  if (!state.lastPlan || !exp.discoveredSpots.length) return;
+  const checkedSet = new Set(exp.checkedDiscoveredIds);
+  const toAdd = exp.discoveredSpots.filter((s) => checkedSet.has(s.name));
+  if (!toAdd.length) return;
+
+  const route = state.lastPlan.results["route-stopover-agent"];
+  if (!Array.isArray(route.spots_to_visit)) route.spots_to_visit = [];
+  const existingNames = new Set(route.spots_to_visit.map((s) => String(s.name || "").trim().toLowerCase()));
+
+  const nextSelected = new Set(state.selections.selected_spot_names);
+  for (const sp of toAdd) {
+    const low = String(sp.name || "").trim().toLowerCase();
+    if (!existingNames.has(low)) {
+      route.spots_to_visit.push({ ...sp, added_from_nearby_city: true, default_selected: true });
+      existingNames.add(low);
+    }
+    nextSelected.add(sp.name);
+  }
+
+  state.inspectedSpotName = toAdd[0].name;
+  exp.discoveredSpots = [];
+  exp.checkedDiscoveredIds = [];
+  exp.sourceNote = `✓ Added ${toAdd.length} spot${toAdd.length > 1 ? "s" : ""} in ${exp.selectedCity} to your interactive list & updated Phone Maps links!`;
+  await applyCustomization({ selected_spot_names: Array.from(nextSelected) }, "destination");
+}
+
+async function removeNearbySpotFromTrip(spotName) {
+  if (!state.lastPlan) return;
+  const route = state.lastPlan.results["route-stopover-agent"];
+  if (Array.isArray(route.spots_to_visit)) {
+    route.spots_to_visit = route.spots_to_visit.filter((s) => s.name !== spotName);
+  }
+  const nextSelected = state.selections.selected_spot_names.filter((n) => n !== spotName);
+  await applyCustomization({ selected_spot_names: nextSelected });
+}
+
 function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null) {
   const mapTab = $("#tab-map");
   // Build static outer shell once per plan so Leaflet container isn't destroyed on every click!
   if (!document.getElementById("tripMapCanvas")) {
     mapTab.innerHTML = `
       <div class="map-workspace">
-        <div class="map-panel">
-          <div class="map-toolbar">
-            <div class="map-toolbar-row">
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <span class="badge badge-green" style="margin:0;">✓ Free Map · No API Key Needed</span>
-                <select id="mapStyleSelect" class="map-style-select" aria-label="Map Provider">
-                  <option value="osm">🗺 Interactive Map (OpenStreetMap)</option>
-                  <option value="gmaps">📍 Google Maps View (No Key)</option>
-                  <option value="carto">✨ Clean Map (CARTO Voyager)</option>
-                  <option value="satellite">🛰 Satellite Imagery (Esri)</option>
-                  <option value="vector">📐 Offline Built-in Vector Map</option>
-                </select>
+        <div class="map-left-col">
+          <div class="map-panel">
+            <div class="map-toolbar">
+              <div class="map-toolbar-row">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <span class="badge badge-green" style="margin:0;">✓ Free Map · No API Key Needed</span>
+                  <select id="mapStyleSelect" class="map-style-select" aria-label="Map Provider">
+                    <option value="osm">🗺 Interactive Map (OpenStreetMap)</option>
+                    <option value="gmaps">📍 Google Maps View (No Key)</option>
+                    <option value="carto">✨ Clean Map (CARTO Voyager)</option>
+                    <option value="satellite">🛰 Satellite Imagery (Esri)</option>
+                    <option value="vector">📐 Offline Built-in Vector Map</option>
+                  </select>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                  <button id="fitRouteBtn" class="btn btn-ghost btn-sm" type="button">Fit Full Route</button>
+                  <button id="focusDestBtn" class="btn btn-ghost btn-sm" type="button">Focus Hotel &amp; Spots</button>
+                  <button id="jumpPhoneLinksBtn" class="btn btn-primary btn-sm" type="button">📱 Send Routes to Phone ↓</button>
+                </div>
               </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                <button id="fitRouteBtn" class="btn btn-ghost btn-sm" type="button">Fit Full Route</button>
-                <button id="focusDestBtn" class="btn btn-ghost btn-sm" type="button">Focus Hotel &amp; Spots</button>
-                <a id="openGoogleMapsRouteBtn" class="book-link primary" href="#" target="_blank" rel="noopener noreferrer">
-                  🧭 Highway Route (Google Maps) ↗
-                </a>
-                <a id="openGoogleMapsLoopBtn" class="book-link" href="#" target="_blank" rel="noopener noreferrer">
-                  📍 Local Spots Loop ↗
-                </a>
+              <div id="mapLayerRow" class="layer-toggles">
+                <label class="layer-toggle"><input type="checkbox" data-layer="route" checked /> Route Line</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="stopovers" checked /> Stopovers</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="fuel" checked /> Fuel Stops</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="hotels" checked /> 3★+ Hotels</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="spots" checked /> Spots</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="restaurants" checked /> Dining</label>
+                <label class="layer-toggle"><input type="checkbox" data-layer="spokes" checked /> Hotel Distance Lines</label>
               </div>
             </div>
-            <div id="mapLayerRow" class="layer-toggles">
-              <label class="layer-toggle"><input type="checkbox" data-layer="route" checked /> Route Line</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="stopovers" checked /> Stopovers</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="fuel" checked /> Fuel Stops</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="hotels" checked /> 3★+ Hotels</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="spots" checked /> Spots</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="restaurants" checked /> Dining</label>
-              <label class="layer-toggle"><input type="checkbox" data-layer="spokes" checked /> Hotel Distance Lines</label>
+            <div id="tripMapCanvas"></div>
+            <div class="map-legend">
+              <span><i class="legend-dot" style="background:#0f4c81;border:2px solid #fbbf24;"></i>Selected Hotel</span>
+              <span><i class="legend-dot" style="background:#334155;"></i>Other 3★+ Hotels</span>
+              <span><i class="legend-dot" style="background:#059669;"></i>Scenic Spot (On)</span>
+              <span><i class="legend-dot" style="background:#0d9488;"></i>Spot (On)</span>
+              <span><i class="legend-dot" style="background:#7c3aed;border:1px solid #fbbf24;"></i>Nearby-City Spot</span>
+              <span><i class="legend-dot" style="background:#94a3b8;"></i>Spot (Off)</span>
+              <span><i class="legend-dot" style="background:#d97706;"></i><span id="mapLegendFuel">Fuel Stop</span></span>
+              <span><i class="legend-dot" style="background:#7c3aed;"></i><span id="mapLegendDining">Curated Dining</span></span>
             </div>
           </div>
-          <div id="tripMapCanvas"></div>
-          <div class="map-legend">
-            <span><i class="legend-dot" style="background:#0f4c81;border:2px solid #fbbf24;"></i>Selected Hotel</span>
-            <span><i class="legend-dot" style="background:#334155;"></i>Other 3★+ Hotels</span>
-            <span><i class="legend-dot" style="background:#059669;"></i>Scenic Spot (On)</span>
-            <span><i class="legend-dot" style="background:#0d9488;"></i>Spot (On)</span>
-            <span><i class="legend-dot" style="background:#94a3b8;"></i>Spot (Off)</span>
-            <span><i class="legend-dot" style="background:#d97706;"></i><span id="mapLegendFuel">Fuel Stop</span></span>
-            <span><i class="legend-dot" style="background:#7c3aed;"></i><span id="mapLegendDining">Curated Dining</span></span>
-          </div>
+          <div id="phoneNavLinksPanel"></div>
         </div>
         <div id="customizerDock" class="customizer-dock"></div>
       </div>
@@ -995,12 +1292,11 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
         fitMapToScope("destination");
       }
     });
+    $("#jumpPhoneLinksBtn")?.addEventListener("click", () => {
+      $("#phoneNavLinksPanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
   }
 
-  const gmapsRouteBtn = $("#openGoogleMapsRouteBtn");
-  if (gmapsRouteBtn) gmapsRouteBtn.href = buildGoogleMapsDirectionsUrl(plan, cust);
-  const gmapsLoopBtn = $("#openGoogleMapsLoopBtn");
-  if (gmapsLoopBtn) gmapsLoopBtn.href = buildGoogleMapsLocalLoopUrl(plan, cust);
   const layerRow = $("#mapLayerRow");
   if (layerRow) layerRow.classList.toggle("hidden", state.mapStyle === "gmaps");
 
@@ -1009,6 +1305,7 @@ function renderMapAndCustomizer(plan, cust, isFreshPlan = false, fitMode = null)
   if ($("#mapLegendFuel")) $("#mapLegendFuel").textContent = `${vName} Fuel Stop`;
   if ($("#mapLegendDining")) $("#mapLegendDining").textContent = `${dietaryLbl} Dining`;
 
+  renderPhoneNavigationPanel(plan, cust);
   renderCustomizerDock(plan, cust);
   drawMapOverlays(plan, cust, isFreshPlan, fitMode);
 }
@@ -1087,6 +1384,7 @@ function renderCustomizerDock(plan, cust) {
           <div>
             <div style="font-weight:700;font-size:0.84rem;">
               ${esc(sp.name)}
+              ${sp.nearby_city ? `<span class="badge badge-purple">🏙 ${esc(sp.nearby_city)}</span>` : ""}
               ${sp.effective_rating ? `<span class="badge badge-blue">${esc(sp.effective_rating)}★</span>` : ""}
               ${sp.is_scenic ? '<span class="badge badge-green">Scenic</span>' : ""}
               ${av.date_label ? `<span class="badge ${avBadgeCls}">Day ${esc(sp.scheduled_day)} · ${av.is_open === false ? "Closed!" : "Open"}</span>` : ""}
@@ -1097,6 +1395,7 @@ function renderCustomizerDock(plan, cust) {
                 🎟 Check Day Availability
               </button>
               ${primaryUrl ? `<a class="book-link" style="padding:2px 8px;font-size:0.72rem;" href="${esc(primaryUrl)}" target="_blank" rel="noopener noreferrer">Book / Info ↗</a>` : ""}
+              ${sp.added_from_nearby_city ? `<button class="chip-btn" style="padding:2px 7px;font-size:0.7rem;color:var(--red);" type="button" data-remove-nearby-spot="${esc(sp.name)}" title="Remove nearby-city spot">✕ Remove</button>` : ""}
             </div>
           </div>
           <button class="spot-focus-btn" type="button" data-focus-spot="${esc(sp.name)}" title="Show on map">📍</button>
@@ -1109,6 +1408,70 @@ function renderCustomizerDock(plan, cust) {
     spots.find((s) => s.name === state.inspectedSpotName) ||
     spots.find((s) => s.selected) ||
     spots[0];
+
+  const nearbyCities = cust.nearby_cities || [];
+  const spotTypes = cust.spot_type_catalog || [
+    { id: "museums", label: "Museums & Art", icon: "🏛" },
+    { id: "scenic_drives", label: "Scenic Drives & Overlooks", icon: "🛣" },
+    { id: "heritage", label: "Heritage & Historic Spots", icon: "🏯" },
+    { id: "nature", label: "Nature, Parks & Trails", icon: "🌲" },
+    { id: "local_culture", label: "Markets & Local Culture", icon: "🛍" },
+  ];
+  const exp = state.nearbyExplorer;
+
+  const nearbyCityPillsHtml = nearbyCities
+    .map((nc) => {
+      const isAct = exp.selectedCity && exp.selectedCity.toLowerCase() === nc.city.toLowerCase();
+      return `
+        <button type="button" class="nearby-city-pill ${isAct ? "active" : ""}" data-pick-nearby-city="${esc(nc.city)}" title="${esc(nc.tagline || "")}">
+          <span>🏙 ${esc(nc.city)}</span>
+          <small>${esc(nc.distance_miles)} mi · ~${esc(nc.drive_minutes)}m ${esc(nc.direction || "")}</small>
+        </button>
+      `;
+    })
+    .join("");
+
+  const spotTypeChipsHtml = spotTypes
+    .map((st) => {
+      const isAct = exp.selectedTypes.includes(st.id);
+      return `<button type="button" class="pref-chip ${isAct ? "active" : ""}" data-nearby-type="${esc(st.id)}">${esc(st.icon || "")} ${esc(st.label)}</button>`;
+    })
+    .join("");
+
+  const discoveredHtml = exp.discoveredSpots.length
+    ? `
+      <div class="nearby-step" style="background:#f0fdfa;border-color:#99f6e4;">
+        <div class="nearby-step-title">
+          <span>Step 3: Review &amp; Add Spots from ${esc(exp.selectedCity)}</span>
+          <span class="xs muted">${exp.discoveredSpots.length} found</span>
+        </div>
+        <div class="nearby-preview-list">
+          ${exp.discoveredSpots
+            .map((sp) => {
+              const checked = exp.checkedDiscoveredIds.includes(sp.name);
+              return `
+                <label class="nearby-preview-item">
+                  <input type="checkbox" data-check-discovered="${esc(sp.name)}" ${checked ? "checked" : ""} />
+                  <div>
+                    <strong>${esc(sp.name)}</strong>
+                    ${sp.effective_rating ? `<span class="badge badge-blue">${esc(sp.effective_rating)}★</span>` : ""}
+                    <span class="badge badge-green">${esc(sp.category || sp.spot_type)}</span>
+                    <div class="xs muted">${sp.ticket_estimate ? money(sp.ticket_estimate) : "Free"} · ${esc(sp.why || "")}</div>
+                  </div>
+                </label>
+              `;
+            })
+            .join("")}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="btn btn-primary btn-sm" id="addDiscoveredSpotsBtn">
+            ➕ Add Selected to Interactive Spots List
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearDiscoveredBtn">Clear</button>
+        </div>
+      </div>
+    `
+    : "";
 
   $("#customizerDock").innerHTML = `
     <div class="dock-card">
@@ -1136,7 +1499,43 @@ function renderCustomizerDock(plan, cust) {
 
     <div class="dock-card">
       <div class="dock-head">
-        <h3>3. Select Spots &amp; Day Availability (${esc(cust.selections.selected_spot_count)}/${esc(cust.selections.total_spot_count)})</h3>
+        <h3>3. Add Spots in Nearby Cities</h3>
+        <span class="xs muted">Pick a nearby city → choose spot types → add to list</span>
+      </div>
+      <div class="nearby-step" style="margin-top:0;">
+        <div class="nearby-step-title">
+          <span>Step 1: Select a Nearby City (instead of vague surroundings)</span>
+        </div>
+        ${nearbyCityPillsHtml ? `<div class="nearby-city-grid">${nearbyCityPillsHtml}</div>` : `<div class="xs muted">Enter any nearby city near ${esc(plan.request?.destination || "your destination")} below:</div>`}
+        <div class="nearby-custom-row">
+          <input id="customNearbyCityInput" type="text" placeholder="Or type any nearby city (e.g., Chimayo, NM or Sedona, AZ)" value="${esc(exp.selectedCity && !nearbyCities.some((c) => c.city.toLowerCase() === exp.selectedCity.toLowerCase()) ? exp.selectedCity : "")}" />
+          <button type="button" class="btn btn-ghost btn-sm" id="selectCustomNearbyCityBtn">Select City</button>
+        </div>
+      </div>
+
+      ${exp.selectedCity ? `
+        <div class="nearby-step">
+          <div class="nearby-step-title">
+            <span>Step 2: What types of spots do you want in <strong>${esc(exp.selectedCity)}</strong>?</span>
+          </div>
+          <div class="toggle-chip-row">${spotTypeChipsHtml}</div>
+          <div style="margin-top:9px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary btn-sm" id="findNearbySpotsBtn" ${exp.loading ? "disabled" : ""}>
+              ${exp.loading ? "Searching spots..." : `🔍 Find Spots in ${esc(exp.selectedCity)}`}
+            </button>
+            <span class="xs muted">Museums, scenic drives, heritage &amp; more</span>
+          </div>
+        </div>
+      ` : `<div class="xs muted" style="margin-top:8px;">👆 Pick a nearby city above and we'll ask which spot types (museums, scenic drives, heritage spots...) you want to add.</div>`}
+
+      ${exp.error ? `<div class="xs" style="color:var(--red);margin-top:8px;"><strong>Note:</strong> ${esc(exp.error)}</div>` : ""}
+      ${exp.sourceNote ? `<div class="xs" style="color:var(--green);margin-top:8px;font-weight:600;">${esc(exp.sourceNote)}</div>` : ""}
+      ${discoveredHtml}
+    </div>
+
+    <div class="dock-card">
+      <div class="dock-head">
+        <h3>4. Interactive Spots List &amp; Day Availability (${esc(cust.selections.selected_spot_count)}/${esc(cust.selections.total_spot_count)})</h3>
         <div style="display:flex;gap:5px;flex-wrap:wrap;">
           <button type="button" class="chip-btn" data-spot-preset="all">All</button>
           <button type="button" class="chip-btn" data-spot-preset="scenic">Scenic Only</button>
@@ -1222,6 +1621,71 @@ function renderCustomizerDock(plan, cust) {
     });
   });
 
+  // Bind Nearby City Selection (Step 1)
+  $$("#customizerDock [data-pick-nearby-city]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.nearbyExplorer.selectedCity = btn.dataset.pickNearbyCity;
+      state.nearbyExplorer.discoveredSpots = [];
+      state.nearbyExplorer.checkedDiscoveredIds = [];
+      state.nearbyExplorer.error = null;
+      state.nearbyExplorer.sourceNote = null;
+      renderCustomizerDock(state.lastPlan, state.customization);
+    });
+  });
+
+  $("#selectCustomNearbyCityBtn")?.addEventListener("click", () => {
+    const typed = ($("#customNearbyCityInput")?.value || "").trim();
+    if (!typed) {
+      $("#customNearbyCityInput")?.focus();
+      return;
+    }
+    state.nearbyExplorer.selectedCity = typed;
+    state.nearbyExplorer.discoveredSpots = [];
+    state.nearbyExplorer.checkedDiscoveredIds = [];
+    state.nearbyExplorer.error = null;
+    state.nearbyExplorer.sourceNote = null;
+    renderCustomizerDock(state.lastPlan, state.customization);
+  });
+
+  // Bind Spot-Type Selection (Step 2)
+  $$("#customizerDock [data-nearby-type]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.nearbyType;
+      const cur = new Set(state.nearbyExplorer.selectedTypes);
+      if (cur.has(id)) {
+        if (cur.size > 1) cur.delete(id);
+      } else {
+        cur.add(id);
+      }
+      state.nearbyExplorer.selectedTypes = Array.from(cur);
+      renderCustomizerDock(state.lastPlan, state.customization);
+    });
+  });
+
+  $("#findNearbySpotsBtn")?.addEventListener("click", discoverNearbyCitySpotsAction);
+
+  // Bind Step 3 Discovered Spot Checkboxes & Add Button
+  $$("#customizerDock [data-check-discovered]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const nm = cb.dataset.checkDiscovered;
+      const cur = new Set(state.nearbyExplorer.checkedDiscoveredIds);
+      if (cb.checked) cur.add(nm);
+      else cur.delete(nm);
+      state.nearbyExplorer.checkedDiscoveredIds = Array.from(cur);
+    });
+  });
+
+  $("#addDiscoveredSpotsBtn")?.addEventListener("click", addDiscoveredNearbySpotsToTrip);
+  $("#clearDiscoveredBtn")?.addEventListener("click", () => {
+    state.nearbyExplorer.discoveredSpots = [];
+    state.nearbyExplorer.checkedDiscoveredIds = [];
+    renderCustomizerDock(state.lastPlan, state.customization);
+  });
+
+  $$("#customizerDock [data-remove-nearby-spot]").forEach((btn) => {
+    btn.addEventListener("click", () => removeNearbySpotFromTrip(btn.dataset.removeNearbySpot));
+  });
+
   // Bind Spot Quick Presets
   $$("#customizerDock [data-spot-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1239,9 +1703,10 @@ function renderCustomizerDock(plan, cust) {
   $$("#customizerDock [data-focus-spot]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const spotName = btn.dataset.focusSpot;
+      const spObj = (cust.spots || []).find((s) => s.name === spotName);
       if (state.mapStyle === "gmaps") {
-        const dest = state.lastPlan?.request?.destination || "";
-        state.gmapsFocusQuery = `${spotName}, ${dest}`;
+        const loc = spObj?.address || spObj?.city || spObj?.nearby_city || state.lastPlan?.request?.destination || "";
+        state.gmapsFocusQuery = spObj?.address ? `${spotName}, ${spObj.address}` : `${spotName}, ${loc}`;
         drawMapOverlays(state.lastPlan, state.customization, false);
         return;
       }
@@ -1486,8 +1951,14 @@ function drawMapOverlays(plan, cust, isFreshPlan = false, fitMode = null) {
   if (state.mapLayers.spots) {
     (cust.spots || []).forEach((sp, idx) => {
       if (sp.lat == null || sp.lng == null) return;
-      const cls = sp.selected ? (sp.is_scenic ? "pin-spot-scenic" : "pin-spot-on") : "pin-spot-off";
-      const iconEmoji = sp.is_scenic ? "⛰" : "★";
+      const cls = !sp.selected
+        ? "pin-spot-off"
+        : sp.is_nearby_city
+          ? "pin-spot-nearby"
+          : sp.is_scenic
+            ? "pin-spot-scenic"
+            : "pin-spot-on";
+      const iconEmoji = sp.is_nearby_city ? "🏙" : sp.is_scenic ? "⛰" : "★";
       const dist = sp.distance_from_hotel_miles != null && !sp.is_en_route
         ? `${sp.distance_from_hotel_miles} mi (~${sp.drive_minutes_from_hotel} min from ${selHotel?.name || "hotel"})`
         : sp.area;
@@ -2100,8 +2571,22 @@ function renderItinerary(plan, cust) {
     .map((d) => `
       <div class="day-card">
         <div class="card-head-row">
-          <h3>Day ${esc(d.day)}${d.date_label ? ` (${esc(d.date_label)})` : ""} — ${esc(d.title)}</h3>
-          ${d.weather ? `<span class="badge badge-blue">${esc(d.weather)}</span>` : ""}
+          <div>
+            <h3>
+              Day ${esc(d.day)}${d.date_label ? ` (${esc(d.date_label)})` : ""} — ${esc(d.title)}
+              ${d.nearby_city ? `<span class="badge badge-purple">🏙 ${esc(d.nearby_city)}</span>` : ""}
+            </h3>
+            ${(d.google_maps_stops || []).length ? `<div class="xs muted" style="margin-top:3px;"><strong>Drive Stops:</strong> ${d.google_maps_stops.map(esc).join(" → ")}</div>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            ${d.weather ? `<span class="badge badge-blue">${esc(d.weather)}</span>` : ""}
+            ${d.google_maps_url ? `
+              <a class="book-link primary" href="${esc(d.google_maps_url)}" target="_blank" rel="noopener noreferrer">
+                📱 Day ${esc(d.day)} Google Maps ↗
+              </a>
+              <button type="button" class="btn btn-ghost btn-sm" data-copy-day-map="${esc(d.google_maps_url)}">📋 Copy</button>
+            ` : ""}
+          </div>
         </div>
         <div class="timeline">
           ${(d.blocks || [])
@@ -2186,6 +2671,12 @@ function renderItinerary(plan, cust) {
       if (cb.checked) cur.add(cb.dataset.tableSpot);
       else cur.delete(cb.dataset.tableSpot);
       applyCustomization({ selected_spot_names: Array.from(cur) });
+    });
+  });
+
+  $$("#tab-itinerary [data-copy-day-map]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      copyTextWithFeedback(btn.dataset.copyDayMap, btn, "📋 Copy");
     });
   });
 }
