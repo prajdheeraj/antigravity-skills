@@ -6,6 +6,7 @@ selected Hotel, Scenic Route Option, and Checked Spots.
 from __future__ import annotations
 
 import math
+import urllib.parse
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,6 +17,8 @@ from engine.availability import (
     check_hotel_availability,
     parse_iso_date,
 )
+from engine.link_resolver import clean_place_name
+from engine.nearby_cities import SPOT_TYPE_CATALOG, suggest_nearby_cities
 from engine.trip_math import (
     estimate_trip_cost,
     plan_bmw_x3_fuel_budget,
@@ -226,8 +229,12 @@ def customize_trip_plan(
         is_sel = name.strip().lower() in selected_set
         straight = haversine_miles(h_lat, h_lng, sp.get("lat"), sp.get("lng"))
         road_mi, drive_min = _road_distance_and_minutes(straight)
-        eff_rating = _find_rating_score(spot_audits, name)
-        is_en_route = (road_mi is not None and road_mi > 75.0) or ("en-route" in (sp.get("area") or "").lower())
+        eff_rating = _find_rating_score(spot_audits, name) or sp.get("effective_rating")
+        is_nearby_city = bool(sp.get("added_from_nearby_city") or sp.get("nearby_city"))
+        is_en_route = (not is_nearby_city) and (
+            (road_mi is not None and road_mi > 75.0)
+            or ("en-route" in (sp.get("area") or "").lower())
+        )
 
         enriched = {
             **sp,
@@ -236,6 +243,7 @@ def customize_trip_plan(
             "distance_from_hotel_miles": road_mi,
             "drive_minutes_from_hotel": drive_min,
             "is_en_route": is_en_route,
+            "is_nearby_city": is_nearby_city,
         }
         enriched_spots.append(enriched)
         if is_sel:
@@ -285,34 +293,82 @@ def customize_trip_plan(
         )
     )
 
-    # 5. Assign spots to exact trip days (avoiding closed days when possible!) & attach day-specific availability
+    # 5. Assign spots to exact trip days (clustering same-nearby-city spots together & avoiding closed days!)
     en_route_selected = [s for s in selected_spots if s["is_en_route"]]
-    dest_selected = sorted(
-        [s for s in selected_spots if not s["is_en_route"]],
-        key=lambda s: (
-            0 if (s["distance_from_hotel_miles"] or 0) <= 12.0 else 1,
-            s["distance_from_hotel_miles"] if s["distance_from_hotel_miles"] is not None else 50.0,
-        ),
-    )
+    dest_selected = [s for s in selected_spots if not s["is_en_route"]]
 
     explore_day_nums = list(range(2, days)) if days >= 3 else [1]
     spot_day_map: Dict[str, int] = {}
     buckets: Dict[int, List[Dict[str, Any]]] = {d: [] for d in explore_day_nums}
+    day_nearby_city_tag: Dict[int, str] = {}
 
     for sp in en_route_selected:
         spot_day_map[sp["name"]] = 1
 
+    # Group spots added from a specific nearby city so they stay together as a clean day trip
+    nearby_groups: Dict[str, List[Dict[str, Any]]] = {}
+    local_dest_spots: List[Dict[str, Any]] = []
     for sp in dest_selected:
+        nc = (sp.get("nearby_city") or "").strip()
+        if nc and sp.get("is_nearby_city"):
+            nearby_groups.setdefault(nc, []).append(sp)
+        else:
+            local_dest_spots.append(sp)
+
+    # Sort nearby-city groups largest first so multi-spot city excursions get their own dedicated day
+    for nc_name, grp_spots in sorted(nearby_groups.items(), key=lambda kv: -len(kv[1])):
+        def _day_score(d_num: int) -> Tuple[int, int, int]:
+            wd_low = WEEKDAY_NAMES[(start_dt + timedelta(days=d_num - 1)).weekday()].lower()
+            open_cnt = sum(
+                1 for s in grp_spots
+                if wd_low not in {c.strip().lower() for c in (s.get("closed_days") or [])}
+            )
+            already_has_city = 1 if d_num in day_nearby_city_tag else 0
+            # Maximize open_cnt, prefer a day without another nearby city, prefer fewer existing spots
+            return (-open_cnt, already_has_city, len(buckets[d_num]))
+
+        best_city_day = min(explore_day_nums, key=_day_score)
+        day_nearby_city_tag.setdefault(best_city_day, nc_name)
+        for sp in grp_spots:
+            closed = {c.strip().lower() for c in (sp.get("closed_days") or [])}
+            best_wd = WEEKDAY_NAMES[(start_dt + timedelta(days=best_city_day - 1)).weekday()].lower()
+            if best_wd not in closed:
+                buckets[best_city_day].append(sp)
+                spot_day_map[sp["name"]] = best_city_day
+            else:
+                open_days = [
+                    d_num for d_num in explore_day_nums
+                    if WEEKDAY_NAMES[(start_dt + timedelta(days=d_num - 1)).weekday()].lower() not in closed
+                ]
+                cand = open_days if open_days else explore_day_nums
+                alt_day = min(cand, key=lambda d: len(buckets[d]))
+                buckets[alt_day].append(sp)
+                spot_day_map[sp["name"]] = alt_day
+
+    local_dest_spots.sort(
+        key=lambda s: (
+            0 if (s["distance_from_hotel_miles"] or 0) <= 12.0 else 1,
+            s["distance_from_hotel_miles"] if s["distance_from_hotel_miles"] is not None else 50.0,
+        )
+    )
+    for sp in local_dest_spots:
         closed = {c.strip().lower() for c in (sp.get("closed_days") or [])}
-        # Pick the open exploration day with the fewest spots assigned so far
         open_days = [
             d_num for d_num in explore_day_nums
             if WEEKDAY_NAMES[(start_dt + timedelta(days=d_num - 1)).weekday()].lower() not in closed
         ]
         candidate_days = open_days if open_days else explore_day_nums
-        best_day = min(candidate_days, key=lambda d: len(buckets[d]))
+        # Prefer days without a distant nearby-city excursion first, then fewest spots
+        best_day = min(
+            candidate_days,
+            key=lambda d: (1 if (d in day_nearby_city_tag and len(explore_day_nums) > 1) else 0, len(buckets[d])),
+        )
         buckets[best_day].append(sp)
         spot_day_map[sp["name"]] = best_day
+
+    # Order each day's stops via greedy nearest-neighbor starting from selected hotel for clean driving loops
+    for d_num in explore_day_nums:
+        buckets[d_num] = _order_spots_for_driving(buckets[d_num], h_lat, h_lng)
 
     # Attach exact calendar date, scheduled day & live availability + booking links to EVERY spot!
     default_dest_day = explore_day_nums[0]
@@ -408,7 +464,20 @@ def customize_trip_plan(
     baseline_total = float((cost_data.get("requested_budget") or {}).get("total_expected") or updated_budget["total_expected"])
     cost_delta = round(updated_budget["total_expected"] - baseline_total, 2)
 
-    # 9. Build Customized Day-by-Day Itinerary with Exact Dates, Availability & Direct Booking URLs
+    # 9. Build Separate Send-to-Phone Google Maps Links (Outbound, Each Stay Day, Return Trip)
+    navigation_links = build_phone_navigation_links(
+        req=req,
+        start_dt=start_dt,
+        route=route,
+        active_route_opt=active_route_opt,
+        fuel_stops=fuel_stops,
+        selected_hotel=selected_hotel,
+        en_route_spots=en_route_selected,
+        buckets=buckets_enriched,
+        day_nearby_city_tag=day_nearby_city_tag,
+    )
+
+    # 10. Build Customized Day-by-Day Itinerary with Exact Dates, Availability & Direct Google Maps Links
     custom_days = _build_custom_itinerary(
         req=req,
         start_dt=start_dt,
@@ -423,6 +492,13 @@ def customize_trip_plan(
         dest_restaurants=dest_restaurants,
         stopover_restaurants=stopover_restaurants,
         scenic_pace=scenic_pace,
+        day_nearby_city_tag=day_nearby_city_tag,
+        navigation_links=navigation_links,
+    )
+
+    nearby_cities = route.get("nearby_cities") or suggest_nearby_cities(
+        destination=destination,
+        dest_coords=route.get("destination_coords"),
     )
 
     return {
@@ -448,13 +524,307 @@ def customize_trip_plan(
         "hotels": enriched_hotels,
         "active_route_option": active_route_opt,
         "route_options": route_options,
+        "nearby_cities": nearby_cities,
+        "spot_type_catalog": SPOT_TYPE_CATALOG,
         "spots": enriched_spots,
         "restaurants": enriched_restaurants,
         "fuel_budget": updated_fuel_budget,
         "duration_recommendation": updated_duration,
         "budget": updated_budget,
         "cost_delta_vs_baseline": cost_delta,
+        "navigation_links": navigation_links,
         "custom_itinerary_days": custom_days,
+    }
+
+
+def _order_spots_for_driving(
+    spots: List[Dict[str, Any]],
+    start_lat: Optional[float],
+    start_lng: Optional[float],
+) -> List[Dict[str, Any]]:
+    """Order a single day's spots using greedy nearest-neighbor from the hotel to avoid zig-zagging."""
+    if len(spots) <= 2 or start_lat is None or start_lng is None:
+        return list(spots)
+    remaining = list(spots)
+    ordered: List[Dict[str, Any]] = []
+    cur_lat, cur_lng = float(start_lat), float(start_lng)
+    while remaining:
+        best_idx = 0
+        best_dist = float("inf")
+        for idx, sp in enumerate(remaining):
+            d = haversine_miles(cur_lat, cur_lng, sp.get("lat"), sp.get("lng"))
+            d_val = d if d is not None else 999.0
+            if d_val < best_dist:
+                best_dist = d_val
+                best_idx = idx
+        nxt = remaining.pop(best_idx)
+        ordered.append(nxt)
+        if nxt.get("lat") is not None and nxt.get("lng") is not None:
+            cur_lat, cur_lng = float(nxt["lat"]), float(nxt["lng"])
+    return ordered
+
+
+def _format_gmaps_query(
+    name: str,
+    address: Optional[str] = None,
+    city: Optional[str] = None,
+    fallback_dest: str = "",
+) -> str:
+    clean = clean_place_name(name)
+    addr = (address or "").strip()
+    if addr:
+        if clean and clean.lower() not in addr.lower():
+            return f"{clean}, {addr}"
+        return addr
+    loc = (city or fallback_dest or "").strip()
+    if clean and loc and loc.lower() not in clean.lower():
+        return f"{clean}, {loc}"
+    return clean or loc
+
+
+def _build_gmaps_dir_url(
+    origin: str,
+    destination: str,
+    waypoints: Optional[List[str]] = None,
+    travelmode: str = "driving",
+) -> str:
+    """Build a reliable, phone-ready Google Maps Directions URL (capped at 8 waypoints)."""
+    orig = (origin or "").strip()
+    dest = (destination or "").strip()
+    cleaned_wp: List[str] = []
+    seen = {orig.lower(), dest.lower()}
+    for wp in waypoints or []:
+        w = (wp or "").strip()
+        if not w:
+            continue
+        low = w.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        cleaned_wp.append(w)
+        if len(cleaned_wp) >= 8:
+            break
+
+    params: List[Tuple[str, str]] = [
+        ("api", "1"),
+        ("origin", orig),
+        ("destination", dest),
+        ("travelmode", travelmode),
+    ]
+    if cleaned_wp:
+        params.append(("waypoints", "|".join(cleaned_wp)))
+    return "https://www.google.com/maps/dir/?" + urllib.parse.urlencode(params)
+
+
+def build_phone_navigation_links(
+    req: Dict[str, Any],
+    start_dt: Any,
+    route: Dict[str, Any],
+    active_route_opt: Dict[str, Any],
+    fuel_stops: List[Dict[str, Any]],
+    selected_hotel: Optional[Dict[str, Any]],
+    en_route_spots: List[Dict[str, Any]],
+    buckets: Dict[int, List[Dict[str, Any]]],
+    day_nearby_city_tag: Dict[int, str],
+) -> Dict[str, Any]:
+    """Generate separate phone-ready Google Maps links for Outbound, Each Stay Day, and Return Trip."""
+    mode = (req.get("mode") or "road").lower()
+    days = max(2, int(req.get("days") or 4))
+    origin = (req.get("origin") or "Origin").strip()
+    destination = (req.get("destination") or "Destination").strip()
+
+    hotel_name = selected_hotel["name"] if selected_hotel else f"{destination} Hotel"
+    hotel_gmaps = (
+        _format_gmaps_query(hotel_name, selected_hotel.get("address"), destination)
+        if selected_hotel
+        else destination
+    )
+
+    def _date_label(day_num: int) -> str:
+        dt = start_dt + timedelta(days=day_num - 1)
+        return f"{WEEKDAY_NAMES[dt.weekday()][:3]}, {dt.strftime('%b %d, %Y')}"
+
+    # Clean highway stopovers excluding origin & destination
+    dest_root = destination.split(",")[0].strip().lower()
+    orig_root = origin.split(",")[0].strip().lower()
+    highway_stopovers: List[str] = []
+    for st in route.get("stopovers") or []:
+        c = (st.get("city") or "").strip()
+        if not c:
+            continue
+        cl = c.lower()
+        if dest_root in cl or orig_root in cl or "airport" in cl:
+            continue
+        # Clean compound stop labels like "Santa Rosa / Tucumcari, NM" -> "Santa Rosa, NM"
+        if " / " in c and "," in c:
+            state_part = c.split(",")[-1].strip()
+            c = f"{c.split(' / ')[0].strip()}, {state_part}"
+        if c not in highway_stopovers:
+            highway_stopovers.append(c)
+
+    # ---- 1. Outbound: Source -> Destination (Day 1) ----
+    if mode == "road":
+        out_wp_queries: List[str] = []
+        out_stop_labels: List[str] = [origin]
+
+        # Add stopovers + scenic corridor anchor towns if scenic option selected
+        for st_city in highway_stopovers[:4]:
+            out_wp_queries.append(st_city)
+            out_stop_labels.append(st_city)
+
+        opt_id = (active_route_opt.get("id") or "").lower()
+        opt_corr = (active_route_opt.get("corridor") or "").lower()
+        if opt_id != "fastest":
+            if "turquoise" in opt_corr or "madrid" in opt_corr:
+                out_wp_queries.append("Madrid, NM")
+                out_stop_labels.append("Madrid, NM (Turquoise Trail)")
+            elif "high road" in opt_corr or "chimayo" in opt_corr or "las vegas nm" in opt_corr:
+                out_wp_queries.extend(["Las Vegas, NM", "Chimayo, NM"])
+                out_stop_labels.extend(["Las Vegas, NM", "Chimayo, NM (High Road)"])
+
+        for es in en_route_spots[:2]:
+            es_q = _format_gmaps_query(es["name"], es.get("address"), es.get("city"), destination)
+            out_wp_queries.append(es_q)
+            out_stop_labels.append(clean_place_name(es["name"]))
+
+        out_stop_labels.append(hotel_name)
+        outbound_url = _build_gmaps_dir_url(origin, hotel_gmaps, out_wp_queries)
+        outbound_title = f"Outbound: {origin} → {hotel_name}"
+        outbound_subtitle = f"Source to Destination via {active_route_opt.get('name', 'Primary Route')} ({active_route_opt.get('one_way_miles', '')} mi)"
+        outbound_orig_lbl = origin
+    else:
+        airport_label = (
+            "Seattle-Tacoma International Airport, SeaTac, WA"
+            if "seattle" in dest_root
+            else f"{destination} Airport"
+        )
+        out_wp_queries = [
+            _format_gmaps_query(es["name"], es.get("address"), es.get("city"), destination)
+            for es in en_route_spots[:2]
+        ]
+        out_stop_labels = [airport_label] + [clean_place_name(es["name"]) for es in en_route_spots[:2]] + [hotel_name]
+        outbound_url = _build_gmaps_dir_url(airport_label, hotel_gmaps, out_wp_queries)
+        outbound_title = f"Day 1 Arrival: {destination} Airport → {hotel_name}"
+        outbound_subtitle = f"Flight arrival from {origin} + airport pickup to your base hotel"
+        outbound_orig_lbl = airport_label
+
+    outbound_leg = {
+        "leg_id": "outbound",
+        "day": 1,
+        "date_label": _date_label(1),
+        "leg_type": "outbound",
+        "title": outbound_title,
+        "subtitle": outbound_subtitle,
+        "origin_label": outbound_orig_lbl,
+        "destination_label": hotel_name,
+        "stops": out_stop_labels,
+        "spot_count": len(en_route_spots),
+        "google_maps_url": outbound_url,
+        "share_text": f"Day 1 ({_date_label(1)}) — {outbound_title}\nStops: {' → '.join(out_stop_labels)}\n{outbound_url}",
+    }
+
+    # ---- 2. Separate Google Maps Link for Each Exploration / Stay Day ----
+    daily_legs: List[Dict[str, Any]] = []
+    explore_day_nums = list(range(2, days)) if days >= 3 else []
+    for d_num in explore_day_nums:
+        day_spots = buckets.get(d_num) or []
+        d_date = _date_label(d_num)
+        nc_tag = day_nearby_city_tag.get(d_num)
+
+        if day_spots:
+            wp_queries = [
+                _format_gmaps_query(sp["name"], sp.get("address"), sp.get("city") or sp.get("nearby_city"), destination)
+                for sp in day_spots[:8]
+            ]
+            stop_labels = [hotel_name] + [clean_place_name(sp["name"]) for sp in day_spots[:8]] + [f"{hotel_name} (Return)"]
+            day_url = _build_gmaps_dir_url(hotel_gmaps, hotel_gmaps, wp_queries)
+            theme_bits = [clean_place_name(sp["name"]) for sp in day_spots[:2]]
+            if nc_tag:
+                day_title = f"Day {d_num} ({nc_tag} Excursion): {' & '.join(theme_bits)}"
+            else:
+                day_title = f"Day {d_num} Itinerary: {' & '.join(theme_bits)}"
+            day_subtitle = f"Round-trip loop from {hotel_name} · {len(day_spots)} stop{'s' if len(day_spots) != 1 else ''}"
+        else:
+            stop_labels = [hotel_name, destination, f"{hotel_name} (Return)"]
+            day_url = _build_gmaps_dir_url(hotel_gmaps, hotel_gmaps, [destination])
+            day_title = f"Day {d_num} Itinerary: Flex Local Exploration ({destination})"
+            day_subtitle = f"Relaxed day around {hotel_name} & {destination}"
+
+        daily_legs.append({
+            "leg_id": f"day-{d_num}",
+            "day": d_num,
+            "date_label": d_date,
+            "leg_type": "day_itinerary",
+            "nearby_city": nc_tag,
+            "title": day_title,
+            "subtitle": day_subtitle,
+            "origin_label": hotel_name,
+            "destination_label": f"{hotel_name} (Round Trip)",
+            "stops": stop_labels,
+            "spot_count": len(day_spots),
+            "google_maps_url": day_url,
+            "share_text": f"Day {d_num} ({d_date}) — {day_title}\nStops: {' → '.join(stop_labels)}\n{day_url}",
+        })
+
+    # ---- 3. Separate Return Trip Link (Destination -> Source, Final Day) ----
+    ret_date = _date_label(days)
+    if mode == "road":
+        ret_waypoints = list(reversed(highway_stopovers[:4]))
+        ret_stop_labels = [hotel_name] + ret_waypoints + [origin]
+        ret_url = _build_gmaps_dir_url(hotel_gmaps, origin, ret_waypoints)
+        ret_title = f"Return Trip: {hotel_name} → {origin}"
+        ret_subtitle = f"Destination back to Source ({active_route_opt.get('one_way_miles', '')} mi · reversed stopovers)"
+        ret_dest_lbl = origin
+    else:
+        airport_label = (
+            "Seattle-Tacoma International Airport, SeaTac, WA"
+            if "seattle" in dest_root
+            else f"{destination} Airport"
+        )
+        ret_fuel = (fuel_stops[-1].get("selected") if fuel_stops else None) or None
+        ret_wp: List[str] = []
+        ret_stop_labels = [hotel_name]
+        if ret_fuel and (ret_fuel.get("address") or ret_fuel.get("name")):
+            fuel_q = _format_gmaps_query(ret_fuel.get("name", "Gas Station"), ret_fuel.get("address"), destination)
+            ret_wp.append(fuel_q)
+            ret_stop_labels.append(f"Fuel: {ret_fuel.get('brand', 'Gas')} Top-Off")
+        ret_stop_labels.append(airport_label)
+        ret_url = _build_gmaps_dir_url(hotel_gmaps, airport_label, ret_wp)
+        ret_title = f"Return Trip: {hotel_name} → {destination} Airport"
+        ret_subtitle = f"Checkout, rental fuel top-off & flight return to {origin}"
+        ret_dest_lbl = airport_label
+
+    return_leg = {
+        "leg_id": "return",
+        "day": days,
+        "date_label": ret_date,
+        "leg_type": "return",
+        "title": ret_title,
+        "subtitle": ret_subtitle,
+        "origin_label": hotel_name,
+        "destination_label": ret_dest_lbl,
+        "stops": ret_stop_labels,
+        "spot_count": 0,
+        "google_maps_url": ret_url,
+        "share_text": f"Day {days} Return ({ret_date}) — {ret_title}\nStops: {' → '.join(ret_stop_labels)}\n{ret_url}",
+    }
+
+    all_legs = [outbound_leg, *daily_legs, return_leg]
+    pack_lines = [
+        f"📍 Google Maps Phone Navigation Pack: {origin} ↔ {destination} ({days} Days)",
+        f"🏨 Base Hotel: {hotel_name}",
+        "",
+    ]
+    for leg in all_legs:
+        pack_lines.append(leg["share_text"])
+        pack_lines.append("")
+
+    return {
+        "outbound": outbound_leg,
+        "daily_itineraries": daily_legs,
+        "return_trip": return_leg,
+        "all_legs": all_legs,
+        "combined_phone_pack_text": "\n".join(pack_lines).strip(),
     }
 
 
@@ -472,6 +842,8 @@ def _build_custom_itinerary(
     dest_restaurants: List[Dict[str, Any]],
     stopover_restaurants: List[Dict[str, Any]],
     scenic_pace: str,
+    day_nearby_city_tag: Optional[Dict[int, str]] = None,
+    navigation_links: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     mode = (req.get("mode") or "road").lower()
     days = max(2, int(req.get("days") or 4))
@@ -624,11 +996,19 @@ def _build_custom_itinerary(
     })
     day1_blocks.append(_fmt_rest_block(_rest(0), "7:15 PM", "Welcome Dinner"))
 
+    nav_by_day = {
+        leg["day"]: leg
+        for leg in ((navigation_links or {}).get("all_legs") or [])
+    }
+
     itinerary.append({
         "day": 1,
         "date_label": _day_date_label(1),
+        "leg_type": "outbound",
         "title": f"Arrival via {active_route_opt['name']} & Check-In at {hotel_name}",
         "weather": _w(0),
+        "google_maps_url": (nav_by_day.get(1) or {}).get("google_maps_url"),
+        "google_maps_stops": (nav_by_day.get(1) or {}).get("stops") or [],
         "blocks": day1_blocks,
     })
 
@@ -665,13 +1045,21 @@ def _build_custom_itinerary(
             blocks.append(_fmt_rest_block(_rest(meal_cursor), "7:15 PM", "Dinner"))
             meal_cursor += 1
 
+            nc_tag = (day_nearby_city_tag or {}).get(day_num)
             theme_bits = [s["name"].split("(")[0].strip() for s in day_spots[:2]]
-            day_title = " & ".join(theme_bits) if theme_bits else f"Relaxed Exploration from {hotel_name}"
+            if nc_tag and theme_bits:
+                day_title = f"{nc_tag} Day Trip: {' & '.join(theme_bits)}"
+            else:
+                day_title = " & ".join(theme_bits) if theme_bits else f"Relaxed Exploration from {hotel_name}"
             itinerary.append({
                 "day": day_num,
                 "date_label": _day_date_label(day_num),
+                "leg_type": "day_itinerary",
+                "nearby_city": nc_tag,
                 "title": day_title,
                 "weather": _w(day_num - 1),
+                "google_maps_url": (nav_by_day.get(day_num) or {}).get("google_maps_url"),
+                "google_maps_stops": (nav_by_day.get(day_num) or {}).get("stops") or [],
                 "blocks": blocks,
             })
 
@@ -703,8 +1091,11 @@ def _build_custom_itinerary(
     itinerary.append({
         "day": days,
         "date_label": _day_date_label(days),
+        "leg_type": "return",
         "title": f"Checkout from {hotel_name} & Return to {origin}",
         "weather": _w(days - 1),
+        "google_maps_url": (nav_by_day.get(days) or {}).get("google_maps_url"),
+        "google_maps_stops": (nav_by_day.get(days) or {}).get("stops") or [],
         "blocks": ret_blocks,
     })
 
