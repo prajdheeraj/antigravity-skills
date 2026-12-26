@@ -1,0 +1,263 @@
+"""Unit & integration tests for the Multi-Agent Trip Planner engine."""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from engine.agents import TripOrchestrator
+from engine.availability import check_attraction_availability, check_hotel_availability
+from engine.customizer import customize_trip_plan, haversine_miles
+from engine.trip_math import (
+    compute_effective_rating,
+    estimate_trip_cost,
+    normalize_brand,
+    plan_bmw_x3_fuel_budget,
+    recommend_trip_duration,
+    select_best_fuel_stop,
+)
+
+
+class TestFuelArbitrage(unittest.TestCase):
+    def test_brand_aliases(self):
+        self.assertEqual(normalize_brand("Sam Gas"), "Sam's Club Gas")
+        self.assertEqual(normalize_brand("Mobbil"), "Mobil")
+        self.assertEqual(normalize_brand("Murphy USA"), "Walmart Gas")
+        self.assertEqual(normalize_brand("Costco Wholesale"), "Costco")
+
+    def test_rejects_87_octane_always(self):
+        res = select_best_fuel_stop([
+            {"brand": "Costco", "name": "Costco", "grades": {"87": 2.75, "93": 3.55}},
+            {"brand": "Sam Gas", "name": "Sam's", "grades": {"87": 2.70, "89": 3.48}},
+        ])
+        self.assertEqual(res["selected"]["brand"], "Costco")
+        self.assertEqual(res["selected"]["octane"], 93)
+        self.assertEqual(res["rejected_below_min_octane"], 2)
+
+    def test_shell_top_tier_wins_within_20_cents(self):
+        res = select_best_fuel_stop([
+            {"brand": "Shell", "name": "Shell Exit 1", "grades": {"89": 3.59, "93": 3.65}},
+            {"brand": "Costco", "name": "Costco", "grades": {"93": 3.50}},
+            {"brand": "Walmart Gas", "name": "Walmart", "grades": {"89": 3.55}},
+        ])
+        self.assertEqual(res["selected"]["brand"], "Shell")
+        self.assertEqual(res["selected"]["octane"], 93)
+        self.assertFalse(res["price_override_triggered"])
+
+    def test_costco_93_wins_when_shell_exceeds_20_cents(self):
+        res = select_best_fuel_stop([
+            {"brand": "Shell", "name": "Shell", "grades": {"89": 3.79, "93": 3.99}},
+            {"brand": "Costco", "name": "Costco", "grades": {"93": 3.49}},
+            {"brand": "Walmart Gas", "name": "Walmart", "grades": {"89": 3.59}},
+        ])
+        self.assertEqual(res["selected"]["brand"], "Costco")
+        self.assertEqual(res["selected"]["octane"], 93)
+        self.assertTrue(res["price_override_triggered"])
+
+    def test_walmart_89_wins_via_price_override(self):
+        res = select_best_fuel_stop([
+            {"brand": "Shell", "name": "Shell", "grades": {"89": 3.85, "93": 4.10}},
+            {"brand": "Walmart Gas", "name": "Walmart", "grades": {"89": 3.45}},
+            {"brand": "Exxon", "name": "Exxon", "grades": {"89": 3.60}},
+        ])
+        self.assertEqual(res["selected"]["brand"], "Walmart Gas")
+        self.assertEqual(res["selected"]["octane"], 89)
+        self.assertTrue(res["price_override_triggered"])
+
+    def test_shell_89_wins_when_shell_93_too_expensive_but_shell_89_within_20_cents(self):
+        res = select_best_fuel_stop([
+            {"brand": "Shell", "name": "Shell", "grades": {"89": 3.59, "93": 3.99}},
+            {"brand": "Walmart Gas", "name": "Walmart", "grades": {"89": 3.50}},
+        ])
+        self.assertEqual(res["selected"]["brand"], "Shell")
+        self.assertEqual(res["selected"]["octane"], 89)
+        self.assertFalse(res["price_override_triggered"])
+
+    def test_bmw_x3_30mpg_fuel_budget(self):
+        fb = plan_bmw_x3_fuel_budget(
+            one_way_miles=600,
+            round_trip=True,
+            local_miles=150,
+            mpg=30.0,
+            fallback_price_per_gal=3.60,
+        )
+        self.assertEqual(fb["total_miles"], 1350.0)
+        self.assertEqual(fb["gallons_needed"], 45.0)
+        self.assertAlmostEqual(fb["estimated_fuel_cost"], 162.0, places=2)
+
+
+class TestRatingsDurationBudget(unittest.TestCase):
+    def test_cross_platform_effective_rating_normalization(self):
+        out = compute_effective_rating(
+            platforms=[
+                {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 1500},
+                {"platform": "Hotels.com", "rating": 9.2, "scale": 10, "review_count": 700},
+                {"platform": "TripAdvisor", "rating": 4.5, "scale": 5, "review_count": 900},
+            ],
+            recent_rating_5=4.7,
+        )
+        self.assertGreater(out["effective_rating"], 4.5)
+        self.assertLessEqual(out["effective_rating"], 5.0)
+        self.assertEqual(out["confidence"], "High")
+        self.assertEqual(out["platform_count"], 3)
+
+    def test_declining_trend_penalizes_score(self):
+        base = [{"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 800}]
+        stable = compute_effective_rating(base, recent_trend="stable")
+        declining = compute_effective_rating(base, recent_trend="declining")
+        self.assertLess(declining["effective_rating"], stable["effective_rating"])
+
+    def test_duration_recommendation_flags_rushed_road_trip(self):
+        rec = recommend_trip_duration(mode="road", requested_days=3, one_way_drive_hours=10.5, must_see_spots=7)
+        self.assertEqual(rec["verdict"], "too_rushed")
+        self.assertGreater(rec["recommended_days"], 3)
+
+    def test_budget_includes_free_breakfast_and_zero_hotel_parking(self):
+        b = estimate_trip_cost(mode="road", nights=3, travelers=2, one_way_miles=600, vehicle_mpg=30.0, avg_fuel_price=3.60, free_breakfast_included=True)
+        self.assertEqual(b["transportation_details"]["hotel_parking"], 0.0)
+        self.assertGreater(b["breakfast_savings_applied"], 0.0)
+        self.assertGreater(b["total_expected"], b["total_low"])
+        self.assertLess(b["total_expected"], b["total_high"])
+
+
+class TestMultiAgentOrchestrator(unittest.TestCase):
+    def test_road_orchestrator_runs_all_8_agents(self):
+        events = []
+        orch = TripOrchestrator(force_demo=True)
+        plan = orch.execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2},
+            emit=lambda ev, data: events.append(ev),
+        )
+        self.assertEqual(len(plan["agent_runs"]), 8)
+        for aid, meta in plan["agent_runs"].items():
+            self.assertEqual(meta["status"], "completed", f"Agent {aid} failed: {meta.get('error')}")
+        self.assertIn("plan_complete", events)
+
+    def test_flight_orchestrator_runs_all_8_agents(self):
+        orch = TripOrchestrator(force_demo=True)
+        plan = orch.execute({"mode": "flight", "origin": "Austin, TX", "destination": "Seattle, WA", "days": 4, "travelers": 2})
+        self.assertEqual(len(plan["agent_runs"]), 8)
+        self.assertEqual(plan["results"]["cost-estimator-agent"]["requested_budget"]["mode"], "flight")
+        self.assertIn("customization", plan)
+
+
+class TestInteractiveMapAndCustomizer(unittest.TestCase):
+    def test_haversine_distance_sanity(self):
+        d = haversine_miles(32.7767, -96.7970, 35.6870, -105.9378)
+        self.assertIsNotNone(d)
+        self.assertTrue(530 <= d <= 600, f"Unexpected Dallas->Santa Fe distance: {d}")
+
+    def test_switching_hotel_changes_distances_breakfast_and_cost(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
+        )
+        base_cust = customize_trip_plan(plan, selected_hotel_name="El Rey Court")
+        lodge_cust = customize_trip_plan(plan, selected_hotel_name="The Lodge at Santa Fe")
+
+        plaza_base = next(s for s in base_cust["spots"] if "Plaza" in s["name"])
+        plaza_lodge = next(s for s in lodge_cust["spots"] if "Plaza" in s["name"])
+        self.assertLess(plaza_lodge["distance_from_hotel_miles"], plaza_base["distance_from_hotel_miles"])
+        self.assertGreater(base_cust["budget"]["breakfast_savings_applied"], 0.0)
+        self.assertEqual(lodge_cust["budget"]["breakfast_savings_applied"], 0.0)
+        self.assertGreater(lodge_cust["budget"]["total_expected"], base_cust["budget"]["total_expected"])
+        self.assertTrue(any("The Lodge at Santa Fe" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
+
+    def test_scenic_route_option_updates_mileage_fuel_and_waypoints(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
+        )
+        fast = customize_trip_plan(plan, selected_route_option_id="fastest")
+        scenic = customize_trip_plan(plan, selected_route_option_id="scenic")
+
+        self.assertGreater(scenic["active_route_option"]["one_way_miles"], fast["active_route_option"]["one_way_miles"])
+        self.assertGreater(scenic["fuel_budget"]["gallons_needed"], fast["fuel_budget"]["gallons_needed"])
+        self.assertGreater(scenic["fuel_budget"]["estimated_fuel_cost"], fast["fuel_budget"]["estimated_fuel_cost"])
+        self.assertGreaterEqual(len(scenic["active_route_option"]["waypoints"]), 6)
+
+    def test_spot_selection_updates_tickets_and_custom_itinerary(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
+        )
+        all_spots = [s["name"] for s in plan["results"]["route-stopover-agent"]["spots_to_visit"]]
+        two_free_spots = ["Canyon Road Arts District", "Turquoise Trail & Madrid Scenic Byway"]
+
+        cust_all = customize_trip_plan(plan, selected_spot_names=all_spots)
+        cust_two = customize_trip_plan(plan, selected_spot_names=two_free_spots)
+
+        self.assertEqual(cust_two["selections"]["selected_spot_count"], 2)
+        self.assertEqual(cust_two["budget"]["items"]["attractions"], 0.0)
+        self.assertGreater(cust_all["budget"]["items"]["attractions"], 0.0)
+        self.assertLess(cust_two["budget"]["total_expected"], cust_all["budget"]["total_expected"])
+
+    def test_mexican_and_mediterranean_with_user_feedback_present(self):
+        for mode, origin, dest in [("road", "Dallas, TX", "Santa Fe, NM"), ("flight", "Austin, TX", "Seattle, WA")]:
+            plan = TripOrchestrator(force_demo=True).execute(
+                {"mode": mode, "origin": origin, "destination": dest, "days": 4, "travelers": 2}
+            )
+            rests = plan["customization"]["restaurants"]
+            groups = {r["cuisine_group"] for r in rests}
+            self.assertIn("Mexican", groups, f"Missing Mexican option in {mode} mode")
+            self.assertIn("Mediterranean", groups, f"Missing Mediterranean option in {mode} mode")
+            for r in rests:
+                self.assertTrue(r.get("user_feedback_summary"), f"Missing user_feedback_summary on {r['name']}")
+                self.assertTrue(r.get("booking_links"), f"Missing booking_links on {r['name']}")
+
+    def test_hotel_availability_and_prefilled_booking_links(self):
+        avail = check_hotel_availability(
+            hotel={"name": "El Rey Court", "nightly_rate": 188.0, "official_booking_url": "https://www.elreycourt.com/"},
+            destination="Santa Fe, NM",
+            start_date="2026-05-15",
+            nights=3,
+            travelers=2,
+            rooms=1,
+        )
+        self.assertEqual(avail["checkin_date"], "2026-05-15")
+        self.assertEqual(avail["checkout_date"], "2026-05-18")
+        providers = [l["provider"] for l in avail["booking_links"]]
+        self.assertIn("Official Website", providers)
+        self.assertIn("Google Hotels", providers)
+        self.assertIn("Hotels.com", providers)
+        self.assertIn("Booking.com", providers)
+        hotels_com = next(l["url"] for l in avail["booking_links"] if l["provider"] == "Hotels.com")
+        self.assertIn("startDate=2026-05-15", hotels_com)
+        self.assertIn("endDate=2026-05-18", hotels_com)
+        self.assertIn("adults=2", hotels_com)
+
+    def test_attraction_closed_day_detection_and_smart_avoidance(self):
+        closed_spot = {
+            "name": "Georgia O'Keeffe Museum & Railyard Market",
+            "closed_days": ["Tuesday", "Wednesday"],
+            "hours": "Thu–Mon 10:00 AM – 5:00 PM",
+            "timed_entry_required": True,
+            "ticket_estimate": 22.0,
+            "official_booking_url": "https://www.okeeffemuseum.org/visit/",
+        }
+        av = check_attraction_availability(
+            spot=closed_spot,
+            destination="Santa Fe, NM",
+            target_date_str="2026-05-19",
+            scheduled_day_num=2,
+            trip_start_date="2026-05-18",
+            trip_days=4,
+        )
+        self.assertFalse(av["is_open"])
+        self.assertEqual(av["severity"], "danger")
+        self.assertIn("Tuesday", av["status"])
+        self.assertIsNotNone(av["alternate_open_day"])
+        self.assertTrue(any(l["url"] == "https://www.okeeffemuseum.org/visit/" for l in av["booking_links"]))
+
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "start_date": "2026-05-18", "days": 5, "travelers": 2}
+        )
+        okeeffe = next(s for s in plan["customization"]["spots"] if "O'Keeffe" in s["name"])
+        self.assertEqual(okeeffe["scheduled_day"], 4)
+        self.assertTrue(okeeffe["availability"]["is_open"])
+
+
+if __name__ == "__main__":
+    unittest.main()
