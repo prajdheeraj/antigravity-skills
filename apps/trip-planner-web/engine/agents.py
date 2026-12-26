@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 from engine.customizer import customize_trip_plan
 from engine.demo_data import build_demo_bundle
 from engine.gemini_client import GeminiInteractionsRunner
+from engine.link_resolver import enrich_items_with_verified_links
 from engine.trip_math import (
     DEFAULT_CUISINES,
     DEFAULT_DIETARY_OPTIONS,
@@ -103,6 +104,7 @@ class BaseTripAgent:
                     json_schema=self.json_schema(),
                     use_google_search=self.use_google_search,
                 )
+                ctx[f"_citations_{self.agent_id}"] = citations
                 processed = self.post_process(raw, req, ctx)
                 mode_used = f"live ({runner.model} via {runner.transport_name})"
             else:
@@ -235,6 +237,7 @@ class RouteStopoverAgent(BaseTripAgent):
                             "timed_entry_required": {"type": "boolean"},
                             "booking_note": {"type": "string"},
                             "official_booking_url": {"type": "string"},
+                            "address": {"type": "string"},
                             "why": {"type": "string"},
                         },
                         "required": ["name", "area", "lat", "lng", "category", "is_scenic", "why"],
@@ -256,6 +259,17 @@ class RouteStopoverAgent(BaseTripAgent):
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
         return demo_bundle["route"]
+
+    def post_process(self, raw_data: Dict[str, Any], req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        citations = ctx.get(f"_citations_{self.agent_id}") or []
+        spots = enrich_items_with_verified_links(
+            raw_data.get("spots_to_visit") or [],
+            destination=req.get("destination", ""),
+            citations=citations,
+            url_field="official_booking_url",
+            allow_network=False,
+        )
+        return {**raw_data, "spots_to_visit": spots}
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +519,7 @@ class HotelScoutAgent(BaseTripAgent):
                             "name": {"type": "string"},
                             "star_rating": {"type": "number"},
                             "location": {"type": "string"},
+                            "address": {"type": "string"},
                             "lat": {"type": "number"},
                             "lng": {"type": "number"},
                             "nightly_rate": {"type": "number"},
@@ -549,6 +564,17 @@ class HotelScoutAgent(BaseTripAgent):
             ],
         }
 
+    def post_process(self, raw_data: Dict[str, Any], req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        citations = ctx.get(f"_citations_{self.agent_id}") or []
+        hotels = enrich_items_with_verified_links(
+            raw_data.get("hotels") or [],
+            destination=req.get("destination", ""),
+            citations=citations,
+            url_field="official_booking_url",
+            allow_network=False,
+        )
+        return {**raw_data, "hotels": hotels}
+
 
 # ---------------------------------------------------------------------------
 # 5. Restaurant & Dining Scout Agent (Chicken, Veg & Goat) (Wave 2)
@@ -584,6 +610,9 @@ class RestaurantDiningAgent(BaseTripAgent):
                             "cuisine": {"type": "string"},
                             "cuisine_group": {"type": "string"},
                             "location": {"type": "string"},
+                            "address": {"type": "string"},
+                            "official_url": {"type": "string"},
+                            "reservation_url": {"type": "string"},
                             "lat": {"type": "number"},
                             "lng": {"type": "number"},
                             "price_tier": {"type": "string"},
@@ -618,6 +647,17 @@ class RestaurantDiningAgent(BaseTripAgent):
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
         return {"restaurants": demo_bundle["restaurants"]}
+
+    def post_process(self, raw_data: Dict[str, Any], req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        citations = ctx.get(f"_citations_{self.agent_id}") or []
+        rests = enrich_items_with_verified_links(
+            raw_data.get("restaurants") or [],
+            destination=req.get("destination", ""),
+            citations=citations,
+            url_field="official_url",
+            allow_network=False,
+        )
+        return {"restaurants": rests}
 
 
 # ---------------------------------------------------------------------------
