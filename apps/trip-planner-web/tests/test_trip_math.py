@@ -13,6 +13,12 @@ if ROOT not in sys.path:
 from engine.agents import TripOrchestrator
 from engine.availability import check_attraction_availability, check_hotel_availability
 from engine.customizer import customize_trip_plan, haversine_miles
+from engine.link_resolver import clean_place_name, match_citation_url, sanitize_url
+from engine.nearby_cities import (
+    SPOT_TYPE_CATALOG,
+    discover_nearby_city_spots,
+    suggest_nearby_cities,
+)
 from engine.trip_math import (
     compute_effective_rating,
     estimate_trip_cost,
@@ -20,6 +26,12 @@ from engine.trip_math import (
     plan_bmw_x3_fuel_budget,
     recommend_trip_duration,
     select_best_fuel_stop,
+)
+from engine.vehicle_specs import (
+    VEHICLE_CATALOG,
+    _parse_tank_gallons_from_text,
+    compute_safe_refuel_interval,
+    lookup_vehicle_specs,
 )
 
 
@@ -148,6 +160,7 @@ class TestMultiAgentOrchestrator(unittest.TestCase):
 
 class TestInteractiveMapAndCustomizer(unittest.TestCase):
     def test_haversine_distance_sanity(self):
+        # Dallas to Santa Fe straight-line is roughly ~560-570 miles
         d = haversine_miles(32.7767, -96.7970, 35.6870, -105.9378)
         self.assertIsNotNone(d)
         self.assertTrue(530 <= d <= 600, f"Unexpected Dallas->Santa Fe distance: {d}")
@@ -157,15 +170,17 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
             {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
         )
         base_cust = customize_trip_plan(plan, selected_hotel_name="El Rey Court")
-        lodge_cust = customize_trip_plan(plan, selected_hotel_name="The Lodge at Santa Fe")
+        lodge_cust = customize_trip_plan(plan, selected_hotel_name="Hotel Glorieta (formerly The Lodge at Santa Fe)")
 
+        # Hotel Glorieta is closer to Santa Fe Plaza than El Rey Court, and has no free breakfast
         plaza_base = next(s for s in base_cust["spots"] if "Plaza" in s["name"])
         plaza_lodge = next(s for s in lodge_cust["spots"] if "Plaza" in s["name"])
         self.assertLess(plaza_lodge["distance_from_hotel_miles"], plaza_base["distance_from_hotel_miles"])
         self.assertGreater(base_cust["budget"]["breakfast_savings_applied"], 0.0)
         self.assertEqual(lodge_cust["budget"]["breakfast_savings_applied"], 0.0)
         self.assertGreater(lodge_cust["budget"]["total_expected"], base_cust["budget"]["total_expected"])
-        self.assertTrue(any("The Lodge at Santa Fe" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
+        # Itinerary mentions selected hotel
+        self.assertTrue(any("Hotel Glorieta" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
 
     def test_scenic_route_option_updates_mileage_fuel_and_waypoints(self):
         plan = TripOrchestrator(force_demo=True).execute(
@@ -229,6 +244,7 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         self.assertIn("adults=2", hotels_com)
 
     def test_attraction_closed_day_detection_and_smart_avoidance(self):
+        # 2026-05-19 is a Tuesday; Georgia O'Keeffe Museum closes Tuesdays & Wednesdays
         closed_spot = {
             "name": "Georgia O'Keeffe Museum & Railyard Market",
             "closed_days": ["Tuesday", "Wednesday"],
@@ -251,12 +267,266 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         self.assertIsNotNone(av["alternate_open_day"])
         self.assertTrue(any(l["url"] == "https://www.okeeffemuseum.org/visit/" for l in av["booking_links"]))
 
+        # When trip runs Mon May 18 -> Thu May 21 (Day 2 = Tue, Day 3 = Wed, Day 4 = Thu),
+        # and Mon May 18 -> Fri May 22 (Day 2 = Tue, Day 3 = Wed, Day 4 = Thu [open!]),
+        # customizer should automatically assign O'Keeffe Museum to Day 4 (Thursday)!
         plan = TripOrchestrator(force_demo=True).execute(
             {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "start_date": "2026-05-18", "days": 5, "travelers": 2}
         )
         okeeffe = next(s for s in plan["customization"]["spots"] if "O'Keeffe" in s["name"])
         self.assertEqual(okeeffe["scheduled_day"], 4)
         self.assertTrue(okeeffe["availability"]["is_open"])
+
+
+class TestCustomizableVehicleAndCuisines(unittest.TestCase):
+    def test_tank_capacity_text_parser(self):
+        self.assertEqual(_parse_tank_gallons_from_text("Fuel capacity: 14.5 US gal (55 L)"), 14.5)
+        self.assertEqual(_parse_tank_gallons_from_text("The fuel tank capacity is 65 L."), 17.2)
+        self.assertEqual(_parse_tank_gallons_from_text("Standard 18.8 gallons tank"), 18.8)
+
+    def test_vehicle_catalog_and_offline_lookup(self):
+        self.assertGreaterEqual(len(VEHICLE_CATALOG), 20)
+        specs = lookup_vehicle_specs("Toyota RAV4 Hybrid", use_live=False, allow_network=False)
+        self.assertEqual(specs["tank_gallons"], 14.5)
+        self.assertEqual(specs["typical_mpg"], 40.0)
+        self.assertEqual(specs["recommended_min_octane"], 87)
+        self.assertEqual(specs["full_tank_range_miles"], 580.0)
+        self.assertEqual(specs["safe_refuel_interval_miles"], compute_safe_refuel_interval(14.5, 40.0))
+
+        # Strips model year gracefully when matching catalog
+        yr_specs = lookup_vehicle_specs("2025 Honda CR-V", use_live=False, allow_network=False)
+        self.assertEqual(yr_specs["tank_gallons"], 14.0)
+
+    def test_custom_vehicle_mileage_tank_and_87_octane_flow(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "days": 4,
+            "travelers": 2,
+            "vehicle_name": "Toyota RAV4 Hybrid",
+            "mpg": 42.0,
+            "tank_gallons": 14.5,
+            "min_octane": 87,
+        })
+        fb = plan["customization"]["fuel_budget"]
+        self.assertEqual(fb["vehicle"], "Toyota RAV4 Hybrid")
+        self.assertEqual(fb["mpg"], 42.0)
+        self.assertEqual(fb["tank_gallons"], 14.5)
+        self.assertAlmostEqual(fb["full_tank_range_miles"], 609.0, places=1)
+        # With min_octane=87, Regular 87 is allowed and wins cheaper than 89/93
+        first_stop = plan["results"]["fuel-optimizer-agent"]["stops"][0]["selected"]
+        self.assertEqual(first_stop["octane"], 87)
+        self.assertIn("Toyota RAV4 Hybrid", plan["results"]["fuel-optimizer-agent"]["policy_summary"])
+        self.assertIn("Toyota RAV4 Hybrid", plan["customization"]["custom_itinerary_days"][0]["blocks"][0]["activity"])
+
+    def test_custom_cuisines_and_dietary_preferences(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "days": 4,
+            "travelers": 2,
+            "cuisines": ["Italian", "Thai", "Korean"],
+            "dietary_options": ["Chicken", "Vegetarian (Veg)", "Seafood"],
+        })
+        rests = plan["customization"]["restaurants"]
+        groups = {r["cuisine_group"] for r in rests}
+        self.assertIn("Italian", groups)
+        self.assertIn("Thai", groups)
+        self.assertIn("Korean", groups)
+        self.assertEqual(plan["customization"]["preferences"]["cuisines"], ["Italian", "Thai", "Korean"])
+        self.assertEqual(plan["customization"]["preferences"]["dietary_options"], ["Chicken", "Vegetarian (Veg)", "Seafood"])
+
+
+class TestVerifiedLinksAndResolver(unittest.TestCase):
+    def test_sanitize_and_citation_matching(self):
+        self.assertIsNone(sanitize_url("https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"))
+        self.assertIsNone(sanitize_url("https://www.yelp.com/biz/foo", allow_aggregators=False))
+        self.assertEqual(sanitize_url("www.elreycourt.com/"), "https://www.elreycourt.com/")
+        self.assertEqual(clean_place_name("Indian Oven (Amarillo Stopover Lunch)"), "Indian Oven")
+        self.assertEqual(clean_place_name("Palo Duro Canyon Overlook (En-Route Detour)"), "Palo Duro Canyon Overlook")
+
+        matched = match_citation_url(
+            "Paper Dosa",
+            [
+                {"title": "TripAdvisor reviews", "url": "https://www.tripadvisor.com/paper-dosa"},
+                {"title": "Paper Dosa Official Site", "url": "https://paper-dosa.com/"},
+            ],
+        )
+        self.assertEqual(matched, "https://paper-dosa.com/")
+
+    def test_demo_road_links_are_actual_and_accurate(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "days": 4, "travelers": 2}
+        )
+        cust = plan["customization"]
+        # Hotel Glorieta (rebranded from The Lodge at Santa Fe) has actual URL
+        glorieta = next(h for h in cust["hotels"] if "Glorieta" in h["name"])
+        self.assertEqual(glorieta["availability"]["booking_links"][0]["url"], "https://www.hotelglorietasantafe.com/")
+        # Hotels.com uses separate destination + hotelName; Google Hotels uses checkin/checkout params
+        hc = next(l["url"] for l in glorieta["availability"]["booking_links"] if l["provider"] == "Hotels.com")
+        gh = next(l["url"] for l in glorieta["availability"]["booking_links"] if l["provider"] == "Google Hotels")
+        self.assertIn("hotelName=", hc)
+        self.assertIn("destination=Santa+Fe", hc)
+        self.assertIn("&checkin=", gh)
+
+        # Amarillo stopover restaurant must NOT search Santa Fe & must use actual official URL
+        indian_oven = next(r for r in cust["restaurants"] if "Indian Oven" in r["name"])
+        self.assertEqual(indian_oven["booking_links"][0]["url"], "https://www.indian-oven.com/")
+        yelp_link = next(l["url"] for l in indian_oven["booking_links"] if l["provider"] == "Yelp")
+        self.assertIn("find_loc=Amarillo", yelp_link)
+        self.assertNotIn("Santa+Fe", yelp_link)
+        # Walk-in restaurants must NOT have bogus OpenTable search links
+        for r in cust["restaurants"]:
+            if not r.get("accepts_opentable"):
+                self.assertFalse(any(l["provider"] == "OpenTable" for l in r["booking_links"]))
+
+        # Free parks/overlooks must NOT show paid Viator search links; Palo Duro has direct parkId=1200105
+        palo = next(s for s in cust["spots"] if "Palo Duro" in s["name"])
+        self.assertIn("parkId=1200105", palo["availability"]["booking_links"][0]["url"])
+        self.assertFalse(any(l["provider"] == "Viator" for l in palo["availability"]["booking_links"]))
+        meow = next(s for s in cust["spots"] if "Meow Wolf" in s["name"])
+        self.assertEqual(meow["availability"]["booking_links"][0]["url"], "https://meowwolf.com/visit/santa-fe")
+
+    def test_demo_flight_links_are_actual_and_accurate(self):
+        plan = TripOrchestrator(force_demo=True).execute(
+            {"mode": "flight", "origin": "Austin, TX", "destination": "Seattle, WA", "days": 4, "travelers": 2}
+        )
+        cust = plan["customization"]
+        kerry = next(s for s in cust["spots"] if "Kerry Park" in s["name"])
+        self.assertEqual(kerry["availability"]["booking_links"][0]["url"], "https://www.seattle.gov/parks/find/parks/kerry-park")
+        self.assertFalse(any(l["provider"] == "Viator" for l in kerry["availability"]["booking_links"]))
+        rainier = next(s for s in cust["spots"] if "Rainier" in s["name"])
+        self.assertEqual(rainier["availability"]["booking_links"][0]["url"], "https://www.nps.gov/mora/index.htm")
+        ferry = next(s for s in cust["spots"] if "Bainbridge" in s["name"])
+        self.assertIn("route=sea-bi", ferry["availability"]["booking_links"][0]["url"])
+        fogon = next(r for r in cust["restaurants"] if "Fogón" in r["name"])
+        self.assertEqual(fogon["booking_links"][0]["url"], "https://www.fogonseattle.com/")
+
+    def test_epa_verify_link_has_no_broken_powersearch_param(self):
+        specs = lookup_vehicle_specs("BMW X3", use_live=False, allow_network=False)
+        for lnk in specs["verify_links"]:
+            self.assertNotIn("PowerSearch.do", lnk["url"])
+
+
+class TestNearbyCitiesAndPhoneNavLinks(unittest.TestCase):
+    def test_suggest_nearby_cities_returns_concrete_named_cities(self):
+        sf_cities = suggest_nearby_cities("Santa Fe, NM")
+        sf_names = [c["city"] for c in sf_cities]
+        self.assertIn("Taos, NM", sf_names)
+        self.assertIn("Albuquerque, NM", sf_names)
+        self.assertIn("Los Alamos, NM", sf_names)
+
+        sea_cities = suggest_nearby_cities("Seattle, WA")
+        sea_names = [c["city"] for c in sea_cities]
+        self.assertIn("Tacoma, WA", sea_names)
+        self.assertIn("Leavenworth, WA", sea_names)
+        self.assertGreaterEqual(len(SPOT_TYPE_CATALOG), 5)
+
+    def test_discover_nearby_city_spots_filters_by_spot_types_with_real_urls(self):
+        res = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["museums", "heritage"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        self.assertEqual(res["nearby_city"], "Taos, NM")
+        spots = res["spots"]
+        self.assertGreaterEqual(len(spots), 2)
+        for sp in spots:
+            self.assertIn(sp["spot_type"], ("museums", "heritage"))
+            self.assertTrue(sp["added_from_nearby_city"])
+            self.assertTrue(sp["official_booking_url"].startswith("https://"))
+
+        # Scenic drives filter returns Rio Grande Gorge Bridge
+        scenic_res = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["scenic_drives"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        self.assertTrue(any("Rio Grande Gorge" in s["name"] for s in scenic_res["spots"]))
+
+    def test_adding_nearby_city_spots_clusters_same_city_and_updates_phone_links(self):
+        # 5-day trip starting Thu May 14, 2026 -> Day 2 = Fri, Day 3 = Sat, Day 4 = Sun (all open for Taos!)
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "start_date": "2026-05-14",
+            "days": 5,
+            "travelers": 2,
+        })
+        taos_data = discover_nearby_city_spots(
+            nearby_city="Taos, NM",
+            spot_types=["museums", "scenic_drives", "heritage"],
+            destination="Santa Fe, NM",
+            allow_network=False,
+        )
+        taos_spots = taos_data["spots"]
+        plan["results"]["route-stopover-agent"]["spots_to_visit"].extend(taos_spots)
+        selected_names = list(plan["customization"]["selections"]["selected_spot_names"]) + [
+            s["name"] for s in taos_spots
+        ]
+        cust = customize_trip_plan(plan, selected_spot_names=selected_names)
+
+        # Nearby-city spots (even >75 road miles away) must NOT be treated as Day 1 en-route stopovers
+        enriched_taos = [s for s in cust["spots"] if s.get("nearby_city") == "Taos, NM"]
+        self.assertEqual(len(enriched_taos), len(taos_spots))
+        for sp in enriched_taos:
+            self.assertFalse(sp["is_en_route"])
+            self.assertTrue(sp["is_nearby_city"])
+            self.assertIn(sp["scheduled_day"], (2, 3, 4))
+
+        # All open Taos spots cluster onto the SAME exploration day!
+        taos_days = {sp["scheduled_day"] for sp in enriched_taos}
+        self.assertEqual(len(taos_days), 1)
+        taos_day = next(iter(taos_days))
+
+        # Verify separate Phone Google Maps Links: Outbound, Each Stay Day (Days 2, 3, 4), and Return Trip!
+        nav = cust["navigation_links"]
+        self.assertEqual(nav["outbound"]["leg_type"], "outbound")
+        self.assertIn("https://www.google.com/maps/dir/?api=1", nav["outbound"]["google_maps_url"])
+        self.assertIn("origin=Dallas", nav["outbound"]["google_maps_url"])
+        self.assertIn("El+Rey+Court", nav["outbound"]["google_maps_url"])
+
+        daily = nav["daily_itineraries"]
+        self.assertEqual([d["day"] for d in daily], [2, 3, 4])
+        for d in daily:
+            self.assertIn("https://www.google.com/maps/dir/?api=1", d["google_maps_url"])
+            self.assertIn("origin=El+Rey+Court", d["google_maps_url"])
+            self.assertIn("destination=El+Rey+Court", d["google_maps_url"])
+
+        taos_leg = next(d for d in daily if d["day"] == taos_day)
+        self.assertEqual(taos_leg["nearby_city"], "Taos, NM")
+        self.assertIn("Taos+Pueblo", taos_leg["google_maps_url"])
+
+        ret = nav["return_trip"]
+        self.assertEqual(ret["leg_type"], "return")
+        self.assertEqual(ret["day"], 5)
+        self.assertIn("origin=El+Rey+Court", ret["google_maps_url"])
+        self.assertIn("destination=Dallas", ret["google_maps_url"])
+        self.assertIn("Outbound:", nav["combined_phone_pack_text"])
+        self.assertIn("Return Trip:", nav["combined_phone_pack_text"])
+
+        # Every custom itinerary day also exposes its own google_maps_url
+        for day_obj in cust["custom_itinerary_days"]:
+            self.assertTrue(day_obj["google_maps_url"].startswith("https://www.google.com/maps/dir/?api=1"))
+
+    def test_separate_phone_google_maps_links_flight_mode(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "flight",
+            "origin": "Austin, TX",
+            "destination": "Seattle, WA",
+            "start_date": "2026-06-12",
+            "days": 4,
+            "travelers": 2,
+        })
+        nav = plan["customization"]["navigation_links"]
+        self.assertIn("Seattle-Tacoma", nav["outbound"]["google_maps_url"])
+        self.assertEqual([d["day"] for d in nav["daily_itineraries"]], [2, 3])
+        self.assertIn("Seattle-Tacoma", nav["return_trip"]["google_maps_url"])
 
 
 if __name__ == "__main__":

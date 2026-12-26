@@ -1,6 +1,6 @@
-# Waypoint — Multi-Agent Trip Planner Web App (Interactive Map, BMW X3 & Flight)
+# Waypoint — Multi-Agent Trip Planner Web App (Interactive Map, Vehicle Fuel & Flight)
 
-A standalone, modular multi-agent travel planning web app featuring **8 dedicated specialist agents** orchestrated in a **3-wave parallel pipeline** with real-time Server-Sent Events (SSE) progress tracking, an **interactive Leaflet map**, live **Hotel / Scenic Route / Spot customization**, **day-specific availability & direct booking links**, **user-feedback-backed Mexican, Mediterranean, and Chicken/Veg/Goat dining**, and a deterministic Python math engine.
+A standalone, modular multi-agent travel planning web app featuring **8 dedicated specialist agents** orchestrated in a **3-wave parallel pipeline** with real-time Server-Sent Events (SSE) progress tracking, an **interactive Leaflet map**, **main-form vehicle dropdown + editable mileage (MPG) + live web fuel tank capacity lookup**, **clickable cuisine & dietary preferences** (defaulting to **BMW X3 30 MPG** & **Mexican / Mediterranean / Chicken / Veg / Goat**), live **Hotel / Scenic Route / Spot customization**, **day-specific availability & direct booking links**, and a deterministic Python math engine.
 
 ## Quick Start (Zero Installs Required on Python 3.9+)
 

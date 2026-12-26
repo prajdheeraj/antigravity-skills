@@ -10,7 +10,88 @@ are calculated live by `engine.trip_math` and `engine.customizer`.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List
+
+
+def _normalize_pref_list(raw: Any, default: List[str]) -> List[str]:
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        return items if items else list(default)
+    if isinstance(raw, str) and raw.strip():
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        return items if items else list(default)
+    return list(default)
+
+
+def _select_demo_restaurants(
+    all_restaurants: List[Dict[str, Any]],
+    cuisines: List[str],
+    destination: str,
+    dest_lat: float,
+    dest_lng: float,
+) -> List[Dict[str, Any]]:
+    """Filter/prioritize demo restaurants to match the user's chosen cuisines."""
+    if not cuisines:
+        return all_restaurants
+
+    wanted_low = [c.lower() for c in cuisines]
+
+    def _matches(rest: Dict[str, Any], target_low: str) -> bool:
+        grp = (rest.get("cuisine_group") or "").lower()
+        cui = (rest.get("cuisine") or "").lower()
+        tokens = [t.strip() for t in target_low.replace("&", "/").split("/") if t.strip()]
+        if target_low in grp or target_low in cui or grp in target_low:
+            return True
+        return any(tok in grp or tok in cui for tok in tokens if len(tok) >= 3)
+
+    matched: List[Dict[str, Any]] = []
+    seen_names = set()
+    missing_cuisines: List[str] = []
+
+    for idx, c_label in enumerate(cuisines):
+        c_low = wanted_low[idx]
+        found_for_cuisine = False
+        for r in all_restaurants:
+            if _matches(r, c_low):
+                found_for_cuisine = True
+                if r["name"] not in seen_names:
+                    matched.append(r)
+                    seen_names.add(r["name"])
+        if not found_for_cuisine:
+            missing_cuisines.append(c_label)
+
+    # Synthesize helpful demo previews for any custom cuisine not in the built-in sample list
+    for idx, custom_c in enumerate(missing_cuisines[:3]):
+        offset = 0.008 * (idx + 1)
+        matched.append({
+            "name": f"{custom_c} Kitchen & Bistro ({destination})",
+            "cuisine": f"Authentic {custom_c}",
+            "cuisine_group": custom_c,
+            "location": f"Central {destination}",
+            "lat": round(dest_lat + offset, 4),
+            "lng": round(dest_lng - offset * 0.7, 4),
+            "price_tier": "$$",
+            "avg_per_person": 27.0,
+            "chicken_pick": f"Signature {custom_c} Spiced Grilled Chicken Entree",
+            "veg_pick": f"Chef's Seasonal Vegetarian {custom_c} Specialty Platter",
+            "goat_pick": f"Slow-Braised {custom_c} Goat / Lamb House Special (or ask for daily special)",
+            "seafood_pick": f"Pan-Seared {custom_c} Coastal Catch",
+            "ambiance": f"Lively local favorite showcasing authentic {custom_c} flavors (Demo Mode preview — add a Gemini API key for live Google Search restaurant picks).",
+            "user_feedback_summary": f"Demo preview for your custom '{custom_c}' preference. Connect a Gemini API key in Settings to pull live top-reviewed {custom_c} spots in {destination}.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 920},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 410},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 215},
+                ],
+                "recent_rating_5": 4.64,
+                "recent_trend": "stable",
+                "pros": [f"Matches your custom {custom_c} preference", "Strong chicken & vegetarian balance"],
+                "red_flags": ["Demo placeholder — enable Live Gemini Search for real-time local venues"],
+            },
+        })
+
+    return matched if matched else all_restaurants
 
 
 def build_demo_bundle(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -20,13 +101,30 @@ def build_demo_bundle(req: Dict[str, Any]) -> Dict[str, Any]:
     destination = (req.get("destination") or ("Santa Fe, NM" if mode == "road" else "Seattle, WA")).strip()
     requested_days = max(1, int(req.get("days") or 4))
     start_date = (req.get("start_date") or "2026-05-15").strip()
+    vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
+    cuisines = _normalize_pref_list(
+        req.get("cuisines"),
+        ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+    )
+    dietary_options = _normalize_pref_list(
+        req.get("dietary_options"),
+        ["Chicken", "Vegetarian (Veg)", "Goat Meat"],
+    )
 
     if mode == "road":
-        return _road_demo(origin, destination, requested_days, start_date)
-    return _flight_demo(origin, destination, requested_days, start_date)
+        return _road_demo(origin, destination, requested_days, start_date, vehicle_name, cuisines, dietary_options)
+    return _flight_demo(origin, destination, requested_days, start_date, vehicle_name, cuisines, dietary_options)
 
 
-def _road_demo(origin: str, destination: str, requested_days: int, start_date: str) -> Dict[str, Any]:
+def _road_demo(
+    origin: str,
+    destination: str,
+    requested_days: int,
+    start_date: str,
+    vehicle_name: str = "BMW X3",
+    cuisines: List[str] = None,
+    dietary_options: List[str] = None,
+) -> Dict[str, Any]:
     is_default = ("dallas" in origin.lower() and "santa fe" in destination.lower())
     one_way_miles = 640.0 if is_default else 560.0
     one_way_hours = 9.5 if is_default else 8.4
@@ -81,7 +179,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "one_way_miles": one_way_miles + 58.0,
                 "one_way_drive_hours": round(one_way_hours + 1.2, 1),
                 "scenic_score": 4.9,
-                "description": "Adds red-rock Palo Duro Canyon rim vistas, artistic mining town Madrid, and twisty NM-14 Turquoise Trail curves tailor-made for the BMW X3.",
+                "description": f"Adds red-rock Palo Duro Canyon rim vistas, artistic mining town Madrid, and twisty NM-14 Turquoise Trail curves tailor-made for your {vehicle_name}.",
                 "waypoints": [
                     [32.7767, -96.7970],  # Dallas
                     [33.9137, -98.4934],  # Wichita Falls
@@ -146,7 +244,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "cumulative_hours": 5.4,
                 "stop_type": "Fuel Zone + Lunch + Scenic",
                 "dwell_minutes": 75,
-                "why": "Ideal BMW X3 refuel window (~365 mi), Palo Duro Canyon rim detour, and top Indian/goat lunch.",
+                "why": f"Ideal {vehicle_name} refuel window (~365 mi), Palo Duro Canyon rim detour, and top stopover lunch.",
             },
             {
                 "order": 3,
@@ -176,6 +274,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "id": "spot-meow-wolf",
                 "name": "Meow Wolf Santa Fe (House of Eternal Return)" if is_default else f"{destination} Signature Immersive Museum",
                 "area": f"Midtown {destination}",
+                "address": "1352 Rufina Cir, Santa Fe, NM 87507" if is_default else "",
                 "lat": 35.6540,
                 "lng": -105.9965,
                 "category": "Art & Immersive",
@@ -188,13 +287,14 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "closed_days": [],
                 "timed_entry_required": True,
                 "booking_note": "Timed-entry slots sell out 3–7 days ahead on weekends — reserve online.",
-                "official_booking_url": "https://tickets.meowwolf.com/santa-fe/" if is_default else "",
+                "official_booking_url": "https://meowwolf.com/visit/santa-fe" if is_default else "",
                 "why": "World-famous multi-sensory interactive art installation — book timed entry early.",
             },
             {
                 "id": "spot-canyon-rd",
                 "name": "Canyon Road Arts District" if is_default else f"{destination} Historic Arts & Walkable District",
                 "area": f"Eastside {destination}",
+                "address": "Canyon Rd, Santa Fe, NM 87501" if is_default else "",
                 "lat": 35.6815,
                 "lng": -105.9255,
                 "category": "Culture & Stroll",
@@ -207,13 +307,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "closed_days": [],
                 "timed_entry_required": False,
                 "booking_note": "Free open-air walk; optional guided art walk tours available.",
-                "official_booking_url": "https://www.visitcanyonroad.com/" if is_default else "",
+                "official_booking_url": "https://visitcanyonroad.com/" if is_default else "",
                 "why": "Half-mile adobe lane lined with 80+ galleries, sculpture gardens, and sunlit courtyards.",
             },
             {
                 "id": "spot-bandelier",
                 "name": "Bandelier National Monument" if is_default else f"{destination} Scenic National Park / Canyon",
                 "area": "45 min NW of Santa Fe" if is_default else f"40 min from {destination}",
+                "city": "Los Alamos, NM" if is_default else destination,
+                "address": "15 Entrance Rd, Los Alamos, NM 87544" if is_default else "",
                 "lat": 35.7789,
                 "lng": -106.2710,
                 "category": "Nature & Scenic",
@@ -227,12 +329,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "timed_entry_required": False,
                 "booking_note": "$25/vehicle pass (valid 7 days); mid-May to Oct shuttle runs 9 AM–3 PM — arrive before 9 AM to drive straight in.",
                 "official_booking_url": "https://www.nps.gov/band/planyourvisit/fees.htm" if is_default else "",
+                "secondary_official_url": "https://www.nps.gov/band/index.htm" if is_default else "",
+                "secondary_official_label": "NPS Official Park Guide",
                 "why": "Ancestral cliff dwellings, wooden ladders into kivas, and dramatic canyon trails.",
             },
             {
                 "id": "spot-plaza",
                 "name": "Santa Fe Plaza & Loretto Chapel" if is_default else f"{destination} Old Town Plaza & Landmarks",
                 "area": f"Downtown {destination}",
+                "address": "207 Old Santa Fe Trail, Santa Fe, NM 87501" if is_default else "",
                 "lat": 35.6870,
                 "lng": -105.9378,
                 "category": "Historic Landmark",
@@ -244,7 +349,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "hours": "Plaza open 24/7 · Loretto Chapel 9:00 AM – 5:00 PM (Sun from 10:30 AM)",
                 "closed_days": [],
                 "timed_entry_required": False,
-                "booking_note": "Loretto Chapel tickets purchased at door or online ($6); Plaza is free.",
+                "booking_note": "Loretto Chapel tickets purchased at door (~$5–$6); Plaza is free.",
                 "official_booking_url": "https://www.lorettochapel.com/" if is_default else "",
                 "why": "400-year-old adobe plaza, Palace of the Governors artisan market, and miraculous spiral staircase.",
             },
@@ -252,6 +357,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "id": "spot-okeeffe",
                 "name": "Georgia O'Keeffe Museum & Railyard Market" if is_default else f"{destination} Botanical Gardens & Local Market",
                 "area": f"Downtown {destination}",
+                "address": "217 Johnson St, Santa Fe, NM 87501" if is_default else "",
                 "lat": 35.6889,
                 "lng": -105.9415,
                 "category": "Museum & Market",
@@ -264,13 +370,14 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "closed_days": ["Tuesday", "Wednesday"],
                 "timed_entry_required": True,
                 "booking_note": "Advance timed tickets strongly recommended; museum closes Tue/Wed.",
-                "official_booking_url": "https://www.okeeffemuseum.org/visit/" if is_default else "",
+                "official_booking_url": "https://www.okeeffemuseum.org/tickets-tours/" if is_default else "",
                 "why": "Iconic Southwest art paired with vibrant local artisan market & coffee roasters.",
             },
             {
                 "id": "spot-hyde-park",
                 "name": "Hyde Memorial State Park & Ski Basin Overlook" if is_default else f"{destination} Sunset Mountain Overlook",
                 "area": "Sangre de Cristo Foothills" if is_default else f"{destination} Scenic Ridge",
+                "address": "740 Hyde Park Rd, Santa Fe, NM 87501" if is_default else "",
                 "lat": 35.7354,
                 "lng": -105.8364,
                 "category": "Scenic Drive & Sunset",
@@ -283,13 +390,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "closed_days": [],
                 "timed_entry_required": False,
                 "booking_note": "$5 day-use parking fee at self-pay station; no reservation needed for scenic overlooks.",
-                "official_booking_url": "https://www.emnrd.nm.gov/spd/find-a-park/hyde-memorial-state-park/" if is_default else "",
-                "why": "Twisty scenic alpine drive in the BMW X3 up to 10,000 ft pines with sweeping sunset vistas.",
+                "official_booking_url": "https://www.emnrd.nm.gov/spd/states-parks/hyde-memorial-state-park/" if is_default else "",
+                "why": f"Twisty scenic alpine drive in your {vehicle_name} up to 10,000 ft pines with sweeping sunset vistas.",
             },
             {
                 "id": "spot-palo-duro",
                 "name": "Palo Duro Canyon Overlook (En-Route Detour)" if is_default else "En-Route Scenic Canyon Overlook",
                 "area": "Amarillo Stopover" if is_default else "Midpoint Stopover",
+                "city": "Canyon, TX" if is_default else "Midpoint Stopover",
+                "address": "11450 Park Rd 5, Canyon, TX 79015" if is_default else "",
                 "lat": 34.9372,
                 "lng": -101.6592,
                 "category": "Scenic Route Gem",
@@ -302,13 +411,17 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "closed_days": [],
                 "timed_entry_required": True,
                 "booking_note": "Texas State Parks day pass ($8/adult) often reaches capacity on Fri–Sun — reserve online beforehand.",
-                "official_booking_url": "https://texasstateparks.reserveamerica.com/" if is_default else "",
+                "official_booking_url": "https://texasstateparks.reserveamerica.com/camping/palo-duro-canyon-state-park/r/deDetails.do?contractCode=TX&parkId=1200105" if is_default else "",
+                "secondary_official_url": "https://tpwd.texas.gov/state-parks/palo-duro-canyon" if is_default else "",
+                "secondary_official_label": "Texas Parks & Wildlife Info",
                 "why": "Second-largest canyon in the US — unforgettable red-rock break midway through the drive.",
             },
             {
                 "id": "spot-turquoise-trail",
                 "name": "Turquoise Trail & Madrid Scenic Byway" if is_default else f"{destination} Scenic Backroad & Artisan Village",
                 "area": "NM-14 South Approach" if is_default else "Scenic South Loop",
+                "city": "Madrid, NM" if is_default else destination,
+                "address": "NM-14, Madrid, NM 87010" if is_default else "",
                 "lat": 35.4061,
                 "lng": -106.1536,
                 "category": "Scenic Byway",
@@ -322,6 +435,8 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "timed_entry_required": False,
                 "booking_note": "Free scenic drive; stop in Madrid for artisan shops & coffee.",
                 "official_booking_url": "https://www.turquoisetrail.org/" if is_default else "",
+                "secondary_official_url": "https://fhwaapps.fhwa.dot.gov/bywaysp/view/byway.aspx?byway=2094" if is_default else "",
+                "secondary_official_label": "National Scenic Byways Guide",
                 "why": "Colorful historic turquoise-mining town of Madrid nestled along dramatic desert mountain curves.",
             },
         ],
@@ -399,6 +514,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "name": "El Rey Court" if is_default else f"{destination} Boutique Courtyard Inn & Spa",
             "star_rating": 3.5,
             "location": f"Cerrillos Arts Corridor, {destination}",
+            "address": "1862 Cerrillos Rd, Santa Fe, NM 87505" if is_default else "",
             "lat": 35.6621,
             "lng": -105.9746,
             "nightly_rate": 188.0,
@@ -432,6 +548,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "name": "Hyatt Place Santa Fe" if is_default else f"Hyatt Place {destination} South",
             "star_rating": 3.5,
             "location": f"Southside / Easy Highway & NM-14 Access, {destination}",
+            "address": "4320 Cerrillos Rd, Santa Fe, NM 87507" if is_default else "",
             "lat": 35.6378,
             "lng": -106.0175,
             "nightly_rate": 164.0,
@@ -462,14 +579,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
         },
         {
             "id": "hotel-lodge-sf",
-            "name": "The Lodge at Santa Fe" if is_default else f"{destination} Hilltop Heritage Lodge",
+            "name": "Hotel Glorieta (formerly The Lodge at Santa Fe)" if is_default else f"{destination} Hilltop Heritage Lodge",
             "star_rating": 4.0,
             "location": f"Hilltop Scenic Overlook (North Plaza / Hyde Park Side), {destination}",
+            "address": "750 N St Francis Dr, Santa Fe, NM 87501" if is_default else "",
             "lat": 35.7042,
             "lng": -105.9482,
             "nightly_rate": 195.0,
             "tax_rate": 0.15,
-            "official_booking_url": "https://www.lodgeatsantafe.com/" if is_default else "",
+            "official_booking_url": "https://www.hotelglorietasantafe.com/" if is_default else "",
             "ambiance": "Elevated Pueblo-Revival hilltop retreat with sweeping Sangre de Cristo mountain sunsets and firelit patio.",
             "amenities": {
                 "three_star_plus": True,
@@ -500,6 +618,10 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "cuisine": "Authentic Mexican",
             "cuisine_group": "Mexican",
             "location": f"Cerrillos / Midtown, {destination}",
+            "address": "3571 Cerrillos Rd, Santa Fe, NM 87507" if is_default else "",
+            "phone": "(505) 471-3224" if is_default else "",
+            "official_url": "",
+            "accepts_opentable": False,
             "lat": 35.6582,
             "lng": -105.9845,
             "price_tier": "$$",
@@ -525,7 +647,10 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "name": "Cleopatra Cafe" if is_default else f"Olive & Cedar Mediterranean Kitchen ({destination})",
             "cuisine": "Mediterranean & Middle Eastern",
             "cuisine_group": "Mediterranean",
-            "location": f"Downtown / St. Francis, {destination}",
+            "location": f"Downtown / Cerrillos, {destination}",
+            "address": "3482 Zafarano Dr, Santa Fe, NM 87507" if is_default else "",
+            "official_url": "https://cleopatrasantafe.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 35.6894,
             "lng": -105.9522,
             "price_tier": "$$",
@@ -552,6 +677,10 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "cuisine": "South Indian Contemporary",
             "cuisine_group": "Indian / Asian",
             "location": f"Midtown / Railyard South, {destination}",
+            "address": "551 W Cordova Rd, Santa Fe, NM 87505" if is_default else "",
+            "phone": "(505) 930-5521" if is_default else "",
+            "official_url": "https://paper-dosa.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 35.6725,
             "lng": -105.9632,
             "price_tier": "$$",
@@ -578,6 +707,9 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "cuisine": "African & Caribbean Fusion",
             "cuisine_group": "African / Caribbean",
             "location": f"Cerrillos Corridor, {destination}",
+            "address": "2010 Cerrillos Rd, Santa Fe, NM 87505" if is_default else "",
+            "official_url": "https://jambocafe.net/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 35.6615,
             "lng": -105.9788,
             "price_tier": "$$",
@@ -604,6 +736,9 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "cuisine": "North Indian / Mughlai",
             "cuisine_group": "Indian / Asian",
             "location": f"Near Plaza, {destination}",
+            "address": "227 Don Gaspar Ave, Santa Fe, NM 87501" if is_default else "",
+            "official_url": "https://www.indiapalacesantafe.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 35.6852,
             "lng": -105.9395,
             "price_tier": "$$",
@@ -630,6 +765,10 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "cuisine": "Indian & Pakistani",
             "cuisine_group": "Indian / Asian",
             "location": "Amarillo, TX (Route Stopover)" if is_default else "Midpoint Stopover",
+            "city": "Amarillo, TX" if is_default else "Midpoint Stopover",
+            "address": "2406 Paramount Blvd, Amarillo, TX 79109" if is_default else "",
+            "official_url": "https://www.indian-oven.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 35.1905,
             "lng": -101.8685,
             "price_tier": "$$",
@@ -651,7 +790,105 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 "red_flags": ["Closes between lunch and dinner (2:30–5:00 PM)"],
             },
         },
+        {
+            "name": "Andiamo!" if is_default else f"Trattoria Bellavista ({destination})",
+            "cuisine": "Artisan Italian",
+            "cuisine_group": "Italian",
+            "location": f"Railyard District, {destination}",
+            "address": "322 Garfield St, Santa Fe, NM 87501" if is_default else "",
+            "official_url": "https://andiamosantafe.com/" if is_default else "",
+            "accepts_opentable": False,
+            "lat": 35.6812,
+            "lng": -105.9488,
+            "price_tier": "$$$",
+            "avg_per_person": 36.0,
+            "chicken_pick": "Herb-Roasted Free-Range Chicken Piccata with Capers & Polenta",
+            "veg_pick": "House-Made Wild Mushroom Ravioli & Roasted Eggplant Parmigiana",
+            "goat_pick": "Slow-Braised Tuscan Goat / Lamb Ragù Pappardelle (seasonal special)",
+            "seafood_pick": "Saffron Seafood Cioppino with Garlic Crostini",
+            "ambiance": "Intimate, lively neighborhood trattoria with candlelit tables and handmade pasta.",
+            "user_feedback_summary": "Diners across Google & TripAdvisor rave about the silky handmade pastas, cozy Railyard charm, and attentive servers.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 1240},
+                    {"platform": "Yelp", "rating": 4.6, "scale": 5, "review_count": 690},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 580},
+                ],
+                "recent_rating_5": 4.72,
+                "recent_trend": "stable",
+                "pros": ["Fresh handmade pasta & vibrant vegetarian options", "Warm, romantic ambiance"],
+                "red_flags": ["Book 3–5 days ahead for Fri–Sat dinner"],
+            },
+        },
+        {
+            "name": "Thai Cafe & Noodle Treats" if is_default else f"Saffron Lotus Thai & Sushi ({destination})",
+            "cuisine": "Thai & Japanese",
+            "cuisine_group": "Thai",
+            "location": f"Midtown, {destination}",
+            "address": "3482 Zafarano Dr Ste A, Santa Fe, NM 87507" if is_default else "",
+            "official_url": "https://www.thaicafesantafenm.com/" if is_default else "",
+            "accepts_opentable": False,
+            "lat": 35.6645,
+            "lng": -105.9702,
+            "price_tier": "$$",
+            "avg_per_person": 24.0,
+            "chicken_pick": "Crispy Basil Chicken Pad Kra Pao & Green Curry Chicken",
+            "veg_pick": "Tofu Pad See Ew, Panang Vegetable Curry & Fresh Summer Rolls",
+            "goat_pick": "Spiced Massaman Curry (ask for braised goat/lamb special)",
+            "seafood_pick": "Chili Lime Garlic Shrimp & Salmon Teriyaki Bowl",
+            "ambiance": "Relaxed, aromatic kitchen prized by locals for made-to-order spice levels.",
+            "user_feedback_summary": "Local regulars praise the authentic Thai heat levels, generous tofu/veg curries, and crisp basil stir-fries.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 980},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 510},
+                    {"platform": "TripAdvisor", "rating": 4.5, "scale": 5, "review_count": 210},
+                ],
+                "recent_rating_5": 4.62,
+                "recent_trend": "improving",
+                "pros": ["Customizable spice levels & crisp fresh vegetables", "Great value & quick seating"],
+                "red_flags": ["Cozy dining room fills quickly at peak dinner"],
+            },
+        },
+        {
+            "name": "Cowgirl BBQ & Grill" if is_default else f"Oak & Ember Smokehouse & Seafood ({destination})",
+            "cuisine": "American BBQ & Seafood",
+            "cuisine_group": "American / BBQ",
+            "location": f"Railyard, {destination}",
+            "address": "319 S Guadalupe St, Santa Fe, NM 87501" if is_default else "",
+            "official_url": "https://cowgirlsantafe.com/" if is_default else "",
+            "accepts_opentable": False,
+            "lat": 35.6805,
+            "lng": -105.9465,
+            "price_tier": "$$",
+            "avg_per_person": 26.0,
+            "chicken_pick": "Hickory-Smoked Half Chicken with Green Chile Honey Glaze",
+            "veg_pick": "Smoked Portobello Fajitas, Black Bean Quinoa Burger & Grilled Corn",
+            "goat_pick": "Slow-Smoked Cabrito / Brisket & Rib Platter (weekend special)",
+            "seafood_pick": "Cedar-Planked Rainbow Trout & Blackened Fish Tacos",
+            "ambiance": "Festive indoor/patio smokehouse with live acoustic music and spacious courtyard.",
+            "user_feedback_summary": "Reviewers highlight the sunny live-music patio, juicy smoked chicken, and surprisingly strong vegetarian & grilled trout choices.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.5, "scale": 5, "review_count": 4300},
+                    {"platform": "Yelp", "rating": 4.3, "scale": 5, "review_count": 1950},
+                    {"platform": "TripAdvisor", "rating": 4.4, "scale": 5, "review_count": 1620},
+                ],
+                "recent_rating_5": 4.52,
+                "recent_trend": "stable",
+                "pros": ["Fun outdoor courtyard with live music", "Huge menu covering BBQ, seafood & vegetarian"],
+                "red_flags": ["Lively patio gets loud on Friday nights"],
+            },
+        },
     ]
+
+    restaurants = _select_demo_restaurants(
+        restaurants,
+        cuisines or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+        destination,
+        35.6870,
+        -105.9378,
+    )
 
     spot_reviews = [
         {"name": route["spots_to_visit"][0]["name"], "platforms": [{"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 14800}, {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 3900}, {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1750}], "recent_rating_5": 4.65, "recent_trend": "stable", "pros": ["Unforgettable immersive art for all ages"], "red_flags": ["Gets crowded midday — book 10 AM opening slot"]},
@@ -670,7 +907,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
             "title": f"Outbound Drive: {origin} → {destination} (via Amarillo Fuel & Lunch)",
             "weather": "79°F Sunny plains → 48°F Crisp evening",
             "blocks": [
-                {"time": "7:00 AM", "activity": f"Depart {origin} in BMW X3 on full tank (89+ octane).", "tag": "Route"},
+                {"time": "7:00 AM", "activity": f"Depart {origin} in {vehicle_name} on full tank (89+ octane).", "tag": "Route"},
                 {"time": "9:15 AM", "activity": "25-min coffee & stretch break in Wichita Falls (140 mi).", "tag": "Stopover"},
                 {"time": "12:30 PM", "activity": "Amarillo Fuel Stop (Costco 93 @ $3.45/gal — >$0.20 price-override beat Shell!) + Goat/Chicken/Veg lunch at Indian Oven.", "tag": "Fuel + Dining"},
                 {"time": "2:00 PM", "activity": "Optional 45-min scenic rim overlook detour at Palo Duro Canyon (4.8★).", "tag": "Scenic Spot"},
@@ -698,7 +935,7 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
                 {"time": "8:30 AM", "activity": "Free hotel breakfast + unhurried morning.", "tag": "Hotel"},
                 {"time": "10:00 AM", "activity": "Explore Santa Fe Plaza, Loretto Chapel & Georgia O'Keeffe Museum (4.5★–4.6★).", "tag": "Spot"},
                 {"time": "1:30 PM", "activity": "Stroll Canyon Road Arts District (4.7★) with local espresso & artisan galleries.", "tag": "Spot"},
-                {"time": "4:45 PM", "activity": "Scenic BMW X3 drive up Hyde Memorial State Park / Ski Basin Overlook (4.7★) for golden-hour views.", "tag": "Scenic Drive"},
+                {"time": "4:45 PM", "activity": f"Scenic {vehicle_name} drive up Hyde Memorial State Park / Ski Basin Overlook (4.7★) for golden-hour views.", "tag": "Scenic Drive"},
                 {"time": "7:30 PM", "activity": "Signature farewell dinner at Paper Dosa (4.7★) — Kerala Goat Curry, Chettinad Chicken & Crispy Masala Dosa.", "tag": "Dining"},
             ],
         },
@@ -727,7 +964,15 @@ def _road_demo(origin: str, destination: str, requested_days: int, start_date: s
     }
 
 
-def _flight_demo(origin: str, destination: str, requested_days: int, start_date: str) -> Dict[str, Any]:
+def _flight_demo(
+    origin: str,
+    destination: str,
+    requested_days: int,
+    start_date: str,
+    vehicle_name: str = "BMW X3",
+    cuisines: List[str] = None,
+    dietary_options: List[str] = None,
+) -> Dict[str, Any]:
     is_default = ("austin" in origin.lower() and "seattle" in destination.lower())
     flight_hours = 4.3 if is_default else 3.5
 
@@ -800,13 +1045,13 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             {"order": 3, "city": "Snoqualmie Falls Scenic Excursion" if is_default else f"{destination} Scenic Half-Day Loop", "lat": 47.5417, "lng": -121.8377, "cumulative_miles": 32, "cumulative_hours": 0.7, "stop_type": "Scenic Day-Trip Stop", "dwell_minutes": 120, "why": "268-foot waterfall overlook + misty cedar trail just 30 min east of Bellevue."},
         ],
         "spots_to_visit": [
-            {"id": "spot-pike", "name": "Pike Place Market & Waterfront" if is_default else f"{destination} Iconic Waterfront Market", "area": f"Downtown {destination}", "lat": 47.6097, "lng": -122.3422, "category": "Market & Culture", "is_scenic": False, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 0.0, "best_time": "Morning (before 10:30 AM)", "hours": "Daily 9:00 AM – 6:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Free entry; food walking tours can be booked online.", "official_booking_url": "https://www.pikeplacemarket.org/" if is_default else "", "why": "Iconic artisan stalls, flower bouquets, and Elliott Bay views."},
-            {"id": "spot-chihuly", "name": "Chihuly Garden and Glass + Space Needle" if is_default else f"{destination} Signature Skyline Observatory", "area": f"Seattle Center, {destination}", "lat": 47.6205, "lng": -122.3493, "category": "Art & Views", "is_scenic": True, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 59.0, "best_time": "Afternoon", "hours": "Daily 9:00 AM – 8:00 PM", "closed_days": [], "timed_entry_required": True, "booking_note": "Combo timed tickets save ~$12 and guarantee sunset/afternoon slots.", "official_booking_url": "https://www.chihulygardenandglass.com/visit/tickets" if is_default else "", "why": "Breathtaking blown-glass conservatory next to 360° skyline views."},
-            {"id": "spot-snoqualmie", "name": "Snoqualmie Falls & Salish Overlook" if is_default else f"{destination} Waterfall & Nature Trail", "area": "35 min East" if is_default else "Day Trip", "lat": 47.5417, "lng": -121.8377, "category": "Nature & Scenic", "is_scenic": True, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 0.0, "best_time": "Morning", "hours": "Daily Dawn to Dusk", "closed_days": [], "timed_entry_required": False, "booking_note": "Free park access; free parking lot fills by 11 AM on sunny weekends.", "official_booking_url": "https://www.snoqualmiefalls.com/" if is_default else "", "why": "Dramatic 268-ft cascade with lush Pacific Northwest evergreen trails."},
-            {"id": "spot-bainbridge", "name": "Bainbridge Island Scenic Ferry" if is_default else f"{destination} Scenic Bay Cruise", "area": "Puget Sound" if is_default else "Harbor", "lat": 47.6231, "lng": -122.5108, "category": "Scenic Ferry", "is_scenic": True, "default_selected": True, "estimated_hours": 3.0, "ticket_estimate": 11.0, "best_time": "Midday / Golden Hour", "hours": "Sailings every ~50 min from 5:30 AM – 11:30 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Walk-on passenger tickets (~$11 round trip; free westbound return) — buy online or at terminal.", "official_booking_url": "https://wsdot.wa.gov/travel/washington-state-ferries" if is_default else "", "why": "Best skyline photo vantage point in the region — walk on or drive aboard."},
-            {"id": "spot-kerry", "name": "Kerry Park Sunset Viewpoint" if is_default else f"{destination} Sunset Overlook", "area": "Queen Anne" if is_default else "Hillside", "lat": 47.6295, "lng": -122.3599, "category": "Scenic Viewpoint", "is_scenic": True, "default_selected": True, "estimated_hours": 1.0, "ticket_estimate": 0.0, "best_time": "Sunset", "hours": "Daily 6:00 AM – 10:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Free public overlook; arrive 25 min before sunset for prime views.", "official_booking_url": "https://www.seattle.gov/parks/allparks/kerry-park" if is_default else "", "why": "Postcard skyline & Mt. Rainier panorama at golden hour."},
-            {"id": "spot-flight-museum", "name": "Museum of Flight" if is_default else f"{destination} Premier Science & Heritage Museum", "area": f"South {destination} (near Airport)", "lat": 47.5180, "lng": -122.2967, "category": "Museum (Indoor)", "is_scenic": False, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 26.0, "best_time": "Afternoon (rain-proof)", "hours": "Daily 10:00 AM – 5:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Online tickets skip admission desk queues; free on-site parking.", "official_booking_url": "https://www.museumofflight.org/Plan-Your-Visit" if is_default else "", "why": "World-class indoor rain-proof backup with Concorde & Apollo exhibits."},
-            {"id": "spot-rainier", "name": "Mt. Rainier Sunrise / Paradise Foothills Scenic Detour" if is_default else f"{destination} Alpine National Park Detour", "area": "90 min SE", "lat": 46.7865, "lng": -121.7353, "category": "Scenic National Park", "is_scenic": True, "default_selected": False, "estimated_hours": 5.0, "ticket_estimate": 30.0, "best_time": "Full-Day Scenic Excursion", "hours": "Open 24/7 (Paradise road weather-dependent; Sunrise seasonal Jul–Sep)", "closed_days": [], "timed_entry_required": True, "booking_note": "Peak-season timed-entry corridor reservation required via Recreation.gov ($2 + $30 vehicle entry).", "official_booking_url": "https://www.recreation.gov/timed-entry/10101917" if is_default else "", "why": "Glacier-capped volcanic majesty, alpine meadows, and dramatic mountain roads."},
+            {"id": "spot-pike", "name": "Pike Place Market & Waterfront" if is_default else f"{destination} Iconic Waterfront Market", "area": f"Downtown {destination}", "address": "85 Pike St, Seattle, WA 98101" if is_default else "", "lat": 47.6097, "lng": -122.3422, "category": "Market & Culture", "is_scenic": False, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 0.0, "best_time": "Morning (before 10:30 AM)", "hours": "Daily 9:00 AM – 6:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Free entry; food walking tours can be booked online.", "official_booking_url": "https://www.pikeplacemarket.org/" if is_default else "", "why": "Iconic artisan stalls, flower bouquets, and Elliott Bay views."},
+            {"id": "spot-chihuly", "name": "Chihuly Garden and Glass + Space Needle" if is_default else f"{destination} Signature Skyline Observatory", "area": f"Seattle Center, {destination}", "address": "305 Harrison St, Seattle, WA 98109" if is_default else "", "lat": 47.6205, "lng": -122.3493, "category": "Art & Views", "is_scenic": True, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 59.0, "best_time": "Afternoon", "hours": "Daily 9:00 AM – 8:00 PM", "closed_days": [], "timed_entry_required": True, "booking_note": "Combo timed tickets save ~$12 and guarantee sunset/afternoon slots.", "official_booking_url": "https://www.chihulygardenandglass.com/" if is_default else "", "why": "Breathtaking blown-glass conservatory next to 360° skyline views."},
+            {"id": "spot-snoqualmie", "name": "Snoqualmie Falls & Salish Overlook" if is_default else f"{destination} Waterfall & Nature Trail", "area": "35 min East" if is_default else "Day Trip", "city": "Snoqualmie, WA" if is_default else destination, "address": "6501 Railroad Ave SE, Snoqualmie, WA 98065" if is_default else "", "lat": 47.5417, "lng": -121.8377, "category": "Nature & Scenic", "is_scenic": True, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 0.0, "best_time": "Morning", "hours": "Daily Dawn to Dusk", "closed_days": [], "timed_entry_required": False, "booking_note": "Free park access; free parking lot fills by 11 AM on sunny weekends.", "official_booking_url": "https://www.snoqualmiefalls.com/" if is_default else "", "why": "Dramatic 268-ft cascade with lush Pacific Northwest evergreen trails."},
+            {"id": "spot-bainbridge", "name": "Bainbridge Island Scenic Ferry" if is_default else f"{destination} Scenic Bay Cruise", "area": "Puget Sound" if is_default else "Harbor", "address": "801 Alaskan Way, Seattle, WA 98104" if is_default else "", "lat": 47.6231, "lng": -122.5108, "category": "Scenic Ferry", "is_scenic": True, "default_selected": True, "estimated_hours": 3.0, "ticket_estimate": 11.0, "best_time": "Midday / Golden Hour", "hours": "Sailings every ~50 min from 5:30 AM – 11:30 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Walk-on passenger tickets (~$11 round trip; free westbound return) — buy online or at Colman Dock terminal.", "official_booking_url": "https://wsdot.com/ferries/schedule/scheduledetails.aspx?route=sea-bi" if is_default else "", "secondary_official_url": "https://wsdot.wa.gov/travel/washington-state-ferries/schedules" if is_default else "", "secondary_official_label": "WSDOT Ferries Schedules", "why": "Best skyline photo vantage point in the region — walk on or drive aboard."},
+            {"id": "spot-kerry", "name": "Kerry Park Sunset Viewpoint" if is_default else f"{destination} Sunset Overlook", "area": "Queen Anne" if is_default else "Hillside", "address": "211 W Highland Dr, Seattle, WA 98119" if is_default else "", "lat": 47.6295, "lng": -122.3599, "category": "Scenic Viewpoint", "is_scenic": True, "default_selected": True, "estimated_hours": 1.0, "ticket_estimate": 0.0, "best_time": "Sunset", "hours": "Daily 6:00 AM – 10:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Free public overlook; arrive 25 min before sunset for prime views.", "official_booking_url": "https://www.seattle.gov/parks/find/parks/kerry-park" if is_default else "", "why": "Postcard skyline & Mt. Rainier panorama at golden hour."},
+            {"id": "spot-flight-museum", "name": "Museum of Flight" if is_default else f"{destination} Premier Science & Heritage Museum", "area": f"South {destination} (near Airport)", "address": "9404 E Marginal Way S, Seattle, WA 98108" if is_default else "", "lat": 47.5180, "lng": -122.2967, "category": "Museum (Indoor)", "is_scenic": False, "default_selected": True, "estimated_hours": 2.5, "ticket_estimate": 26.0, "best_time": "Afternoon (rain-proof)", "hours": "Daily 10:00 AM – 5:00 PM", "closed_days": [], "timed_entry_required": False, "booking_note": "Online tickets skip admission desk queues; free on-site parking.", "official_booking_url": "https://www.museumofflight.org/" if is_default else "", "why": "World-class indoor rain-proof backup with Concorde & Apollo exhibits."},
+            {"id": "spot-rainier", "name": "Mt. Rainier Sunrise / Paradise Foothills Scenic Detour" if is_default else f"{destination} Alpine National Park Detour", "area": "90 min SE", "city": "Ashford, WA" if is_default else destination, "address": "Mount Rainier National Park, WA" if is_default else "", "lat": 46.7865, "lng": -121.7353, "category": "Scenic National Park", "is_scenic": True, "default_selected": False, "estimated_hours": 5.0, "ticket_estimate": 30.0, "best_time": "Full-Day Scenic Excursion", "hours": "Open 24/7 (Paradise road weather-dependent; Sunrise seasonal Jul–Sep)", "closed_days": [], "timed_entry_required": False, "booking_note": "$30/vehicle entrance pass valid 7 days; check NPS road conditions & Recreation.gov for permits/camping.", "official_booking_url": "https://www.nps.gov/mora/index.htm" if is_default else "", "secondary_official_url": "https://www.recreation.gov/camping/gateways/2835" if is_default else "", "secondary_official_label": "Recreation.gov Passes & Permits", "why": "Glacier-capped volcanic majesty, alpine meadows, and dramatic mountain roads."},
         ],
     }
 
@@ -854,6 +1099,7 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "name": "Embassy Suites by Hilton Seattle-Bellevue" if is_default else f"Embassy Suites {destination} Eastside",
             "star_rating": 3.5,
             "location": f"Bellevue / 15 min from Downtown {destination}",
+            "address": "3225 158th Ave SE, Bellevue, WA 98008" if is_default else "",
             "lat": 47.5782,
             "lng": -122.1319,
             "nightly_rate": 192.0,
@@ -887,6 +1133,7 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "name": "Cedarbrook Lodge" if is_default else f"{destination} Garden Sanctuary Lodge",
             "star_rating": 4.0,
             "location": f"18-Acre Natural Oasis near SEA Airport & Museum of Flight, {destination}",
+            "address": "18525 36th Ave S, SeaTac, WA 98188" if is_default else "",
             "lat": 47.4368,
             "lng": -122.2836,
             "nightly_rate": 238.0,
@@ -922,6 +1169,9 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "cuisine": "Authentic Mexican",
             "cuisine_group": "Mexican",
             "location": f"Capitol Hill, {destination}",
+            "address": "600 E Pine St, Seattle, WA 98122" if is_default else "",
+            "official_url": "https://www.fogonseattle.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 47.6152,
             "lng": -122.3248,
             "price_tier": "$$",
@@ -948,6 +1198,9 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "cuisine": "Lebanese & Mediterranean",
             "cuisine_group": "Mediterranean",
             "location": f"Ballard, {destination}",
+            "address": "2408 NW 80th St, Seattle, WA 98117" if is_default else "",
+            "yelp_url": "https://www.yelp.com/biz/cafe-munir-seattle" if is_default else "",
+            "accepts_opentable": False,
             "lat": 47.6762,
             "lng": -122.3871,
             "price_tier": "$$$",
@@ -974,6 +1227,10 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "cuisine": "Hyderabadi & Pan-Indian",
             "cuisine_group": "Indian / Asian",
             "location": f"Eastside, {destination}",
+            "city": "Redmond, WA" if is_default else destination,
+            "address": "16651 Redmond Way, Redmond, WA 98052" if is_default else "",
+            "official_url": "https://www.kanishkacuisine.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 47.6695,
             "lng": -122.1190,
             "price_tier": "$$",
@@ -1000,6 +1257,9 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             "cuisine": "Ethiopian",
             "cuisine_group": "African / Caribbean",
             "location": f"North {destination}",
+            "address": "15105 15th Ave NE, Shoreline, WA 98155" if is_default else "",
+            "official_url": "https://jebenacafe.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 47.7082,
             "lng": -122.3135,
             "price_tier": "$$",
@@ -1022,10 +1282,12 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
             },
         },
         {
-            "name": "Kathmandu MoMoCha / Taste of Himalaya" if is_default else f"Himalayan Peak Kitchen ({destination})",
+            "name": "Kathmandu MoMoCha" if is_default else f"Himalayan Peak Kitchen ({destination})",
             "cuisine": "Nepali & Himalayan",
             "cuisine_group": "Indian / Asian",
-            "location": f"Capitol Hill / Central {destination}",
+            "location": f"Central {destination}",
+            "official_url": "https://www.kathmandumomocha.com/" if is_default else "",
+            "accepts_opentable": False,
             "lat": 47.6148,
             "lng": -122.3208,
             "price_tier": "$$",
@@ -1047,7 +1309,105 @@ def _flight_demo(origin: str, destination: str, requested_days: int, start_date:
                 "red_flags": ["Limited street parking — easy evening lot"],
             },
         },
+        {
+            "name": "Tavolàta Belltown" if is_default else f"Osteria Corso ({destination})",
+            "cuisine": "Handmade Italian",
+            "cuisine_group": "Italian",
+            "location": f"Belltown, {destination}",
+            "address": "2323 2nd Ave, Seattle, WA 98121" if is_default else "",
+            "official_url": "https://tavolata.com/locations/belltown" if is_default else "",
+            "accepts_opentable": False,
+            "lat": 47.6142,
+            "lng": -122.3468,
+            "price_tier": "$$$",
+            "avg_per_person": 38.0,
+            "chicken_pick": "Wood-Fired Herb Chicken with Lemon Jus & Polenta",
+            "veg_pick": "Fresh Burrata, Rigatoni Pomodoro & Truffle Mushroom Tagliatelle",
+            "goat_pick": "Braised Tuscan Goat / Lamb Ragù Rigatoni",
+            "seafood_pick": "Dungeness Crab & Manila Clam Linguine",
+            "ambiance": "Sleek industrial-warm Italian kitchen famed for fresh extruded pasta made daily.",
+            "user_feedback_summary": "Diners rave about the handmade pasta texture, lively communal tables, and attentive hospitality.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 2180},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1410},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 590},
+                ],
+                "recent_rating_5": 4.64,
+                "recent_trend": "stable",
+                "pros": ["Fresh handmade pasta & Pacific Northwest seafood pasta", "Great happy hour value"],
+                "red_flags": ["Book dinner reservations 4–7 days in advance"],
+            },
+        },
+        {
+            "name": "Pestle Rock Isan Thai" if is_default else f"Lotus Flame Thai & Japanese ({destination})",
+            "cuisine": "Northern Thai & Japanese",
+            "cuisine_group": "Thai",
+            "location": f"Ballard, {destination}",
+            "address": "2305 NW Market St, Seattle, WA 98107" if is_default else "",
+            "official_url": "https://pestlerock.com/" if is_default else "",
+            "accepts_opentable": False,
+            "lat": 47.6660,
+            "lng": -122.3845,
+            "price_tier": "$$",
+            "avg_per_person": 28.0,
+            "chicken_pick": "Charcoal-Grilled Kai Yang Chicken & Crispy Spicy Chicken Larb",
+            "veg_pick": "Wok-Charred Mushroom Pad Kee Mao, Papaya Salad & Green Curry Veg",
+            "goat_pick": "Slow-Simmered Spicy Herbal Goat / Beef Curry (house special)",
+            "seafood_pick": "Steamed Chili-Lime Wild Salmon & Garlic Prawns",
+            "ambiance": "Vibrant Ballard Thai dining room recognized for bold, authentic Isan recipes.",
+            "user_feedback_summary": "Over 1,800 Google reviewers praise the smoky kai yang grilled chicken, bold wok flavors, and vibrant vegetarian options.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 1890},
+                    {"platform": "Yelp", "rating": 4.5, "scale": 5, "review_count": 1220},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 310},
+                ],
+                "recent_rating_5": 4.68,
+                "recent_trend": "improving",
+                "pros": ["Bold, authentic regional Thai dishes", "Easy vegetarian & gluten-free swaps"],
+                "red_flags": ["Walk-ins wait 25–35 min on weekends"],
+            },
+        },
+        {
+            "name": "Duke's Seafood & Woodfire Grill" if is_default else f"Harbor Grill & Smokehouse ({destination})",
+            "cuisine": "Pacific Northwest Seafood & American BBQ",
+            "cuisine_group": "Seafood",
+            "location": f"South Lake Union / Waterfront, {destination}",
+            "address": "1111 Fairview Ave N, Seattle, WA 98109" if is_default else "",
+            "official_url": "https://dukesseafood.com/" if is_default else "",
+            "accepts_opentable": True,
+            "lat": 47.6269,
+            "lng": -122.3376,
+            "price_tier": "$$$",
+            "avg_per_person": 36.0,
+            "chicken_pick": "Alder-Smoked Free-Range Chicken with Roasted Garlic Mash",
+            "veg_pick": "Harvest Wild Mushroom Bowl, Roasted Heirloom Carrots & Quinoa Salad",
+            "goat_pick": "Slow-Braised Northwest Pasture Lamb / Goat Shank (seasonal)",
+            "seafood_pick": "Wild Alaskan King Salmon & Award-Winning Clam Chowder",
+            "ambiance": "Sunlit lakefront dining room with sustainable seafood, warm timber decor, and patio views.",
+            "user_feedback_summary": "Guests praise the ultra-fresh wild Alaskan salmon, scenic Lake Union patio, and warm Pacific Northwest service.",
+            "reviews_raw": {
+                "platforms": [
+                    {"platform": "Google", "rating": 4.6, "scale": 5, "review_count": 3450},
+                    {"platform": "Yelp", "rating": 4.4, "scale": 5, "review_count": 1680},
+                    {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 1120},
+                ],
+                "recent_rating_5": 4.63,
+                "recent_trend": "stable",
+                "pros": ["100% sustainable wild seafood & scenic waterfront patio", "Great gluten-free & chicken options"],
+                "red_flags": ["Reserve patio seating for sunny sunset evenings"],
+            },
+        },
     ]
+
+    restaurants = _select_demo_restaurants(
+        restaurants,
+        cuisines or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"],
+        destination,
+        47.6062,
+        -122.3321,
+    )
 
     spot_reviews = [
         {"name": route["spots_to_visit"][0]["name"], "platforms": [{"platform": "Google", "rating": 4.7, "scale": 5, "review_count": 98000}, {"platform": "TripAdvisor", "rating": 4.6, "scale": 5, "review_count": 29500}], "recent_rating_5": 4.68, "recent_trend": "stable", "pros": ["Iconic vibrant market energy"], "red_flags": ["Arrive before 10:30 AM to beat peak crowds"]},
