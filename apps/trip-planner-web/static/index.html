@@ -3,10 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Waypoint — 8-Agent Trip Planner (Interactive Map, BMW X3 & Flight)</title>
+  <title>Waypoint — 8-Agent Trip Planner (Interactive Map, Vehicle Fuel &amp; Flight)</title>
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';"
     crossorigin=""
   />
   <link rel="stylesheet" href="/styles.css" />
@@ -38,7 +39,7 @@
       <div class="topbar-actions">
         <span id="runtimeBadge" class="status-pill status-demo">Interactive Demo Mode</span>
         <button id="openSettingsBtn" class="btn btn-ghost" type="button">
-          ⚙ Live Gemini &amp; BMW X3 Settings
+          ⚙ Live Gemini &amp; Fuel Rules
         </button>
       </div>
     </div>
@@ -51,7 +52,7 @@
         <div>
           <h1>Plan &amp; customize your trip with 8 specialist agents</h1>
           <p class="muted">
-            Interactive route map · Select spots, 3★+ heated-pool hotel &amp; scenic routes with live day availability &amp; direct booking links · BMW X3 (30 MPG) fuel · Mexican, Mediterranean &amp; Chicken/Veg/Goat dining
+            Interactive route map · Select spots, 3★+ heated-pool hotel &amp; scenic routes with day availability &amp; booking links · Custom vehicle MPG, web tank lookup &amp; cuisine/dietary preferences
           </p>
         </div>
         <div class="preset-row">
@@ -64,7 +65,7 @@
         <div class="mode-toggle" role="radiogroup" aria-label="Travel Mode">
           <button type="button" class="mode-btn active" data-mode="road">
             <strong>Road Trip</strong>
-            <span>BMW X3 · <span id="mpgLabel">30</span> MPG · Min 89 Octane</span>
+            <span><span id="vehicleLabel">BMW X3</span> · <span id="mpgLabel">30</span> MPG · <span id="tankLabel">17.2</span> gal · Min <span id="octaneLabel">89</span> Oct</span>
           </button>
           <button type="button" class="mode-btn" data-mode="flight">
             <strong>Flight Trip</strong>
@@ -99,12 +100,99 @@
           </label>
         </div>
 
+        <!-- Customizable Vehicle (Dropdown + Mileage + Web Tank Lookup) & Cuisine/Dietary Panel -->
+        <div class="prefs-panel">
+          <div class="prefs-box">
+            <div class="prefs-head">
+              <span class="prefs-title">🚗 Vehicle, Mileage &amp; Tank Capacity</span>
+              <span id="tankRangePill" class="mini-pill">~516 mi tank · refuel ~380 mi</span>
+            </div>
+            <div class="vehicle-select-row">
+              <label class="field">
+                <span>Select Vehicle</span>
+                <select id="vehicleSelect">
+                  <option value="BMW X3" selected>BMW X3 · 30 MPG · 17.2 gal (Luxury Compact SUV)</option>
+                  <option value="__custom__">✏️ Custom Vehicle (Enter Any Model)...</option>
+                </select>
+              </label>
+            </div>
+            <div id="customVehicleWrap" class="custom-vehicle-row hidden">
+              <label class="field" style="flex:1;">
+                <span>Custom Vehicle (Year, Make &amp; Model)</span>
+                <input id="customVehicleInput" type="text" placeholder="e.g., 2024 Ford Bronco, Acura RDX, Subaru Forester" />
+              </label>
+              <button id="lookupCustomVehicleBtn" class="btn btn-primary btn-sm" type="button">
+                🔍 Fetch Tank &amp; Specs
+              </button>
+            </div>
+            <div class="vehicle-metrics-grid">
+              <label class="field">
+                <span>Your Mileage (MPG)</span>
+                <input id="mainMpgInput" type="number" step="0.5" min="8" max="120" value="30" required />
+              </label>
+              <label class="field">
+                <span>Tank Capacity (gal)</span>
+                <div class="tank-input-row">
+                  <input id="tankGallonsInput" type="number" step="0.1" min="8" max="45" value="17.2" required />
+                  <button id="fetchTankBtn" class="btn btn-ghost btn-sm" type="button" title="Look up fuel tank capacity from the web">
+                    🌐 Fetch
+                  </button>
+                </div>
+              </label>
+              <label class="field">
+                <span>Min Octane</span>
+                <select id="mainOctaneSelect">
+                  <option value="87">87 Regular</option>
+                  <option value="89" selected>89 Midgrade</option>
+                  <option value="91">91 Premium</option>
+                  <option value="93">93 Premium</option>
+                </select>
+              </label>
+            </div>
+            <div id="tankLookupStatus" class="xs muted" style="margin-top:8px;line-height:1.45;">
+              Pick any vehicle above or enter a custom model — click <strong>🌐 Fetch</strong> to verify tank capacity online.
+            </div>
+          </div>
+
+          <div class="prefs-box">
+            <div class="prefs-head">
+              <span class="prefs-title">🍽 Preferred Cuisines &amp; Dietary Options</span>
+              <button id="resetPrefsBtn" class="chip-btn" type="button" style="padding:3px 9px;font-size:0.72rem;">Reset Defaults</button>
+            </div>
+            <div class="xs muted" style="font-weight:600;margin-bottom:5px;">Cuisines (click to toggle):</div>
+            <div id="cuisineChipRow" class="toggle-chip-row">
+              <button type="button" class="pref-chip active" data-cuisine="Mexican">Mexican</button>
+              <button type="button" class="pref-chip active" data-cuisine="Mediterranean">Mediterranean</button>
+              <button type="button" class="pref-chip active" data-cuisine="Indian / Asian">Indian / Asian</button>
+              <button type="button" class="pref-chip active" data-cuisine="African / Caribbean">African / Caribbean</button>
+              <button type="button" class="pref-chip" data-cuisine="Italian">Italian</button>
+              <button type="button" class="pref-chip" data-cuisine="Thai">Thai</button>
+              <button type="button" class="pref-chip" data-cuisine="Japanese">Japanese</button>
+              <button type="button" class="pref-chip" data-cuisine="American / BBQ">American / BBQ</button>
+              <button type="button" class="pref-chip" data-cuisine="Seafood">Seafood</button>
+            </div>
+            <div class="xs muted" style="font-weight:600;margin:8px 0 5px;">Protein / Dietary Options:</div>
+            <div id="dietaryChipRow" class="toggle-chip-row">
+              <button type="button" class="pref-chip active" data-dietary="Chicken">Chicken</button>
+              <button type="button" class="pref-chip active" data-dietary="Vegetarian (Veg)">Vegetarian (Veg)</button>
+              <button type="button" class="pref-chip active" data-dietary="Goat Meat">Goat Meat</button>
+              <button type="button" class="pref-chip" data-dietary="Seafood">Seafood</button>
+              <button type="button" class="pref-chip" data-dietary="Vegan">Vegan</button>
+              <button type="button" class="pref-chip" data-dietary="Halal">Halal</button>
+              <button type="button" class="pref-chip" data-dietary="Gluten-Free">Gluten-Free</button>
+              <button type="button" class="pref-chip" data-dietary="Lamb">Lamb</button>
+            </div>
+            <div class="custom-dining-row">
+              <input id="customCuisinesInput" type="text" placeholder="+ More cuisines (e.g., Korean, Peruvian)" />
+              <input id="customDietaryInput" type="text" placeholder="+ Dietary notes (e.g., Spicy, Dairy-Free)" />
+            </div>
+          </div>
+        </div>
+
         <div class="form-footer">
-          <div class="policy-pills">
-            <span class="mini-pill">Fuel Pref: Shell → Costco → Walmart → Sam's → Mobil → Exxon</span>
-            <span class="mini-pill">Min 89 Oct · 91/93 Costco/Shell · &gt;$0.20 Price Override</span>
+          <div id="policyPills" class="policy-pills">
+            <span class="mini-pill">Fuel Pref: Shell → Costco → Walmart → Sam's → Mobil → Exxon (&gt;$0.20 Override)</span>
             <span class="mini-pill">Hotels: 3★+ · Heated Pool · Breakfast/Rest · Free Parking &amp; Wi-Fi</span>
-            <span class="mini-pill">Dining: Mexican · Mediterranean · Chicken · Veg · Goat (User Feedback)</span>
             <span class="mini-pill">Day Availability &amp; Direct Booking Links</span>
           </div>
           <button id="planBtn" class="btn btn-primary" type="submit">
@@ -132,9 +220,9 @@
         <button class="tab-btn active" data-tab="map" role="tab">🗺 Interactive Map &amp; Customize</button>
         <button class="tab-btn" data-tab="overview" role="tab">Overview &amp; Optimal Length</button>
         <button class="tab-btn" data-tab="route" role="tab">Route &amp; Weather</button>
-        <button class="tab-btn" data-tab="fuel" role="tab">BMW X3 Fuel Plan</button>
+        <button id="fuelTabBtn" class="tab-btn" data-tab="fuel" role="tab">BMW X3 Fuel Plan</button>
         <button class="tab-btn" data-tab="hotels" role="tab">3★+ Hotels &amp; Reviews</button>
-        <button class="tab-btn" data-tab="dining" role="tab">Dining (Mexican/Med/Goat)</button>
+        <button id="diningTabBtn" class="tab-btn" data-tab="dining" role="tab">Dining (Mexican/Med/Goat)</button>
         <button class="tab-btn" data-tab="itinerary" role="tab">Customized Itinerary</button>
         <button class="tab-btn" data-tab="budget" role="tab">Budget &amp; Sandbox Tools</button>
       </nav>
@@ -186,12 +274,21 @@
             </select>
           </label>
           <label class="field">
-            <span>BMW X3 Average MPG</span>
-            <input id="mpgInput" type="number" step="0.5" min="10" max="60" value="30" />
+            <span>Vehicle Name</span>
+            <input id="modalVehicleNameInput" type="text" value="BMW X3" />
+          </label>
+          <label class="field">
+            <span>Average MPG</span>
+            <input id="mpgInput" type="number" step="0.5" min="8" max="120" value="30" />
+          </label>
+          <label class="field">
+            <span>Fuel Tank Capacity (gal)</span>
+            <input id="modalTankInput" type="number" step="0.1" min="8" max="45" value="17.2" />
           </label>
           <label class="field">
             <span>Minimum Octane Grade</span>
             <select id="minOctaneSelect">
+              <option value="87">87 (Regular Min)</option>
               <option value="89" selected>89 (Midgrade Min · 91/93 Costco/Shell)</option>
               <option value="91">91 (Premium Min)</option>
               <option value="93">93 (Premium Max)</option>
@@ -211,6 +308,7 @@
 
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';document.head.appendChild(s);"
     crossorigin=""
   ></script>
   <script src="/app.js"></script>
