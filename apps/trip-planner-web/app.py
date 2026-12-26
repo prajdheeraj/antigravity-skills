@@ -5,8 +5,6 @@ Serves the interactive frontend (static/) and exposes:
   - GET  /api/health
   - POST /api/plan               (JSON full run)
   - POST /api/plan/stream        (Server-Sent Events live 3-wave agent progress)
-  - POST /api/customize          (Live hotel, scenic route, and spot customization)
-  - POST /api/availability       (Day-specific hotel/attraction availability & booking links)
   - POST /api/tools/fuel         (Interactive BMW X3 fuel arbitrage calculator)
   - POST /api/tools/rating       (Interactive cross-platform Effective Rating calculator)
   - POST /api/tools/budget       (Interactive budget & duration calculator)
@@ -42,6 +40,8 @@ from engine.gemini_client import (
     load_dotenv_file,
 )
 from engine.trip_math import (
+    DEFAULT_CUISINES,
+    DEFAULT_DIETARY_OPTIONS,
     DEFAULT_VEHICLE,
     FUEL_BRAND_PREFERENCE,
     compute_effective_rating,
@@ -50,6 +50,7 @@ from engine.trip_math import (
     recommend_trip_duration,
     select_best_fuel_stop,
 )
+from engine.vehicle_specs import VEHICLE_CATALOG, lookup_vehicle_specs
 
 load_dotenv_file(os.path.join(BASE_DIR, ".env"))
 
@@ -89,6 +90,9 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                     "default_model": os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL,
                     "allowed_models": list(ALLOWED_MODELS),
                     "vehicle_default": DEFAULT_VEHICLE,
+                    "vehicle_catalog": VEHICLE_CATALOG,
+                    "cuisine_defaults": DEFAULT_CUISINES,
+                    "dietary_defaults": DEFAULT_DIETARY_OPTIONS,
                     "fuel_brand_preference": FUEL_BRAND_PREFERENCE,
                     "agents": get_agent_catalog(),
                 },
@@ -191,6 +195,26 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
+        if path == "/api/vehicle/specs":
+            try:
+                v_name = (payload.get("vehicle_name") or "BMW X3").strip()
+                use_live = bool(payload.get("use_live", True))
+                runner = (
+                    GeminiInteractionsRunner(api_key=payload.get("api_key"), model=payload.get("model"))
+                    if use_live
+                    else None
+                )
+                specs = lookup_vehicle_specs(
+                    vehicle_name=v_name,
+                    runner=runner,
+                    use_live=use_live,
+                    allow_network=bool(payload.get("allow_network", True)),
+                )
+                self._send_json(HTTPStatus.OK, specs)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
         if path == "/api/tools/fuel":
             try:
                 res = select_best_fuel_stop(
@@ -203,6 +227,8 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                         one_way_miles=float(payload["one_way_miles"]),
                         stay_days=int(payload.get("days", 4)),
                         mpg=float(payload.get("mpg", 30.0)),
+                        tank_gallons=float(payload.get("tank_gallons", 17.2)),
+                        vehicle_name=payload.get("vehicle_name") or "BMW X3",
                         stop_evaluations=[res],
                     )
                 self._send_json(HTTPStatus.OK, res)
@@ -235,6 +261,8 @@ class TripPlannerHandler(BaseHTTPRequestHandler):
                     one_way_miles=float(payload.get("one_way_miles", 600.0)),
                     avg_fuel_price=float(payload.get("avg_fuel_price", 3.60)),
                     vehicle_mpg=float(payload.get("vehicle_mpg", 30.0)),
+                    vehicle_name=payload.get("vehicle_name") or "BMW X3",
+                    tank_gallons=float(payload.get("tank_gallons", 17.2)),
                     round_trip_flight_per_person=float(payload.get("round_trip_flight_per_person", 360.0)),
                     daily_dining_per_person=float(payload.get("daily_dining_per_person", 75.0)),
                     attractions_per_person=float(payload.get("attractions_per_person", 95.0)),

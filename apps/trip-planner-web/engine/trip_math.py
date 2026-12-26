@@ -19,6 +19,10 @@ import math
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+# ---------------------------------------------------------------------------
+# Constants & User Preferences
+# ---------------------------------------------------------------------------
+
 DEFAULT_VEHICLE = {
     "name": "BMW X3",
     "mpg": 30.0,
@@ -28,6 +32,20 @@ DEFAULT_VEHICLE = {
     "max_price_spread_for_brand_pref": 0.20,
 }
 
+DEFAULT_CUISINES: List[str] = [
+    "Mexican",
+    "Mediterranean",
+    "Indian / Asian",
+    "African / Caribbean",
+]
+
+DEFAULT_DIETARY_OPTIONS: List[str] = [
+    "Chicken",
+    "Vegetarian (Veg)",
+    "Goat Meat",
+]
+
+# Strict preference order (1 = highest preference)
 FUEL_BRAND_PREFERENCE: List[str] = [
     "Shell",
     "Costco",
@@ -39,6 +57,10 @@ FUEL_BRAND_PREFERENCE: List[str] = [
 
 TOP_TIER_BRANDS = {"Shell", "Costco", "Mobil", "Exxon"}
 
+# Preferred octane grades per brand (all must be >= 89):
+# - Costco: 91 or 93 (lower price; typically skips 89)
+# - Shell: 91 or 93 (Top Tier V-Power), with 89 also accepted if within spread
+# - Others: 89 where available, fallback to 91/93
 BRAND_PREFERRED_OCTANES: Dict[str, List[int]] = {
     "Shell": [93, 91, 89],
     "Costco": [93, 91, 89],
@@ -128,6 +150,7 @@ def _grade_preference_rank(brand: str, octane: int) -> int:
     order = BRAND_PREFERRED_OCTANES.get(canonical, [89, 91, 93])
     if octane in order:
         return order.index(octane)
+    # Handle 92 or other >=89 octanes gracefully
     if octane >= 91:
         return 0 if canonical in ("Shell", "Costco") else 1
     if octane >= 89:
@@ -140,7 +163,25 @@ def select_best_fuel_stop(
     min_octane: int = 89,
     max_spread: float = 0.20,
 ) -> Dict[str, Any]:
-    """Select the optimal fuel station & octane grade for one stop area."""
+    """Select the optimal fuel station & octane grade for one stop area.
+
+    Each candidate dict supports:
+      - brand: str (e.g. "Shell", "Costco", "Walmart Gas", "Sam Gas", "Mobil", "Exxon")
+      - name: str (optional display name/address)
+      - location: str (city/exit)
+      - grades: dict mapping octane (87/89/91/93 as int or str) -> price_per_gal float
+        OR single-grade shorthand: octane: int, price: float
+      - detour_miles: float (optional)
+
+    Selection Policy:
+      1. Reject any grade < min_octane (default 89).
+      2. Find cheapest qualifying (>= min_octane) price across all candidates.
+      3. Filter to options within <= max_spread ($0.20/gal) of cheapest qualifying price.
+         - If a preferred brand exceeds the cheapest qualifying price by > $0.20/gal,
+           it is disqualified so price wins!
+      4. Among options within $0.20/gal of the cheapest, pick by:
+         (brand preference rank, brand's preferred octane order, lowest price, detour).
+    """
     qualifying_options: List[Dict[str, Any]] = []
     rejected_under_min: List[Dict[str, Any]] = []
 
@@ -200,12 +241,14 @@ def select_best_fuel_stop(
             "rejected_below_min_octane": len(rejected_under_min),
         }
 
+    # Cheapest qualifying option (>= min_octane)
     cheapest = min(
         qualifying_options,
         key=lambda o: (o["price_per_gal"], o["brand_rank"], o["detour_miles"]),
     )
     min_price = cheapest["price_per_gal"]
 
+    # Highest-preference brand option regardless of price (to explain if override triggered)
     highest_pref_overall = min(
         qualifying_options,
         key=lambda o: (
@@ -220,6 +263,7 @@ def select_best_fuel_stop(
         if (opt["price_per_gal"] - min_price) <= (max_spread + 1e-9)
     ]
 
+    # Pick winner among options within $0.20/gal of cheapest
     winner = min(
         within_spread,
         key=lambda o: (
@@ -238,7 +282,7 @@ def select_best_fuel_stop(
         reason = (
             f"Price override (>${max_spread:.2f}/gal rule): {highest_pref_overall['brand']} "
             f"({highest_pref_overall['octane']} oct @ ${highest_pref_overall['price_per_gal']:.2f}) "
-            f"was +${pref_gap:.2f}/gal above cheapest qualifying >=89 fuel, so selected "
+            f"was +${pref_gap:.2f}/gal above cheapest qualifying >={min_octane} fuel, so selected "
             f"{winner['brand']} ({winner['octane']} oct @ ${winner['price_per_gal']:.2f}/gal)."
         )
     elif winner["brand"] == cheapest["brand"] and winner["octane"] == cheapest["octane"]:
@@ -246,7 +290,7 @@ def select_best_fuel_stop(
         reason = (
             f"Best overall value & preference: {winner['brand']}{tt} "
             f"{winner['octane']} octane at ${winner['price_per_gal']:.2f}/gal "
-            f"(cheapest qualifying >=89 option)."
+            f"(cheapest qualifying >={min_octane} option)."
         )
     else:
         tt = " (Top Tier)" if winner["top_tier"] else ""
@@ -257,6 +301,7 @@ def select_best_fuel_stop(
             f"{cheapest['octane']} oct @ ${min_price:.2f}/gal)."
         )
 
+    # Deduplicate alternatives by (station name, brand), keeping best qualifying grade per station
     ranked_all = sorted(
         qualifying_options,
         key=lambda o: (
@@ -300,22 +345,33 @@ def plan_bmw_x3_fuel_budget(
     stay_days: int = 3,
     mpg: float = 30.0,
     tank_gallons: float = 17.2,
-    safe_refuel_interval_miles: float = 380.0,
+    safe_refuel_interval_miles: Optional[float] = None,
     stop_evaluations: Optional[List[Dict[str, Any]]] = None,
     fallback_price_per_gal: float = 3.75,
+    vehicle_name: str = "BMW X3",
 ) -> Dict[str, Any]:
-    """Calculate BMW X3 fuel consumption, refuel stop count, and exact fuel cost."""
+    """Calculate vehicle fuel consumption, refuel stop count, and exact fuel cost."""
+    v_name = (vehicle_name or "BMW X3").strip()
+    t_gal = max(8.0, float(tank_gallons or 17.2))
+    eff_mpg = max(8.0, float(mpg or 30.0))
     route_miles = float(one_way_miles) * (2.0 if round_trip else 1.0)
     if local_miles is None:
         local_miles = max(30.0, float(stay_days) * 35.0)
     total_miles = round(route_miles + float(local_miles), 1)
-    gallons_needed = round(total_miles / float(mpg), 2)
-    full_tank_range = round(float(tank_gallons) * float(mpg), 1)
+    gallons_needed = round(total_miles / eff_mpg, 2)
+    full_tank_range = round(t_gal * eff_mpg, 1)
+    if safe_refuel_interval_miles is None:
+        if abs(t_gal - 17.2) < 0.05 and abs(eff_mpg - 30.0) < 0.05:
+            safe_interval = 380.0
+        else:
+            safe_interval = round(max(160.0, full_tank_range * 0.74), 1)
+    else:
+        safe_interval = float(safe_refuel_interval_miles)
 
     recommended_refuel_stops_one_way = max(
-        0, int(math.ceil(float(one_way_miles) / float(safe_refuel_interval_miles))) - 1
+        0, int(math.ceil(float(one_way_miles) / safe_interval)) - 1
     )
-    if float(one_way_miles) >= 240 and recommended_refuel_stops_one_way == 0:
+    if float(one_way_miles) >= (safe_interval * 0.63) and recommended_refuel_stops_one_way == 0:
         recommended_refuel_stops_one_way = 1
 
     prices: List[float] = []
@@ -329,11 +385,11 @@ def plan_bmw_x3_fuel_budget(
     estimated_fuel_cost = round(gallons_needed * avg_price, 2)
 
     return {
-        "vehicle": "BMW X3",
-        "mpg": mpg,
-        "tank_gallons": tank_gallons,
+        "vehicle": v_name,
+        "mpg": eff_mpg,
+        "tank_gallons": round(t_gal, 1),
         "full_tank_range_miles": full_tank_range,
-        "safe_refuel_interval_miles": safe_refuel_interval_miles,
+        "safe_refuel_interval_miles": safe_interval,
         "one_way_miles": round(float(one_way_miles), 1),
         "route_miles": round(route_miles, 1),
         "estimated_local_miles": round(float(local_miles), 1),
@@ -348,6 +404,13 @@ def plan_bmw_x3_fuel_budget(
     }
 
 
+plan_vehicle_fuel_budget = plan_bmw_x3_fuel_budget
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Effective Rating Engine
+# ---------------------------------------------------------------------------
+
 def compute_effective_rating(
     platforms: List[Dict[str, Any]],
     recent_rating_5: Optional[float] = None,
@@ -355,7 +418,15 @@ def compute_effective_rating(
     prior_mean: float = 4.0,
     prior_weight: float = 1.5,
 ) -> Dict[str, Any]:
-    """Compute a normalized, recency-adjusted cross-platform effective rating (0-5)."""
+    """Compute a normalized, recency-adjusted cross-platform effective rating (0-5).
+
+    Each platform entry:
+      - platform: str (e.g. "Google", "Hotels.com", "TripAdvisor", "Booking.com", "Yelp")
+      - rating: float
+      - scale: float (5.0 or 10.0; auto-inferred if omitted and rating > 5.0)
+      - review_count: int (optional; defaults to 50)
+      - recent_note: str (optional)
+    """
     normalized_rows: List[Dict[str, Any]] = []
     weighted_sum = 0.0
     total_weight = 0.0
@@ -409,8 +480,10 @@ def compute_effective_rating(
             "platform_breakdown": [],
         }
 
+    # Bayesian shrinkage protects against tiny sample sizes
     bayesian_5 = (weighted_sum + prior_mean * prior_weight) / (total_weight + prior_weight)
 
+    # Recency adjustment (recent 6-12 months reviews carry 30% weight if provided)
     trend_clean = (recent_trend or "stable").strip().lower()
     if recent_rating_5 is not None:
         r5 = max(0.0, min(5.0, float(recent_rating_5)))
@@ -445,6 +518,10 @@ def compute_effective_rating(
     }
 
 
+# ---------------------------------------------------------------------------
+# Optimal Trip Duration Advisor
+# ---------------------------------------------------------------------------
+
 def recommend_trip_duration(
     mode: str,
     requested_days: int,
@@ -460,7 +537,7 @@ def recommend_trip_duration(
     if mode_clean == "road":
         travel_days_each_way = max(0.5, math.ceil(one_way_drive_hours / max_comfortable_drive_hours_per_day))
         if one_way_drive_hours <= 4.0:
-            travel_days_total = 1.0
+            travel_days_total = 1.0  # Half day out + half day back
         else:
             travel_days_total = float(travel_days_each_way * 2)
         overnight_stopovers_each_way = max(0, int(math.ceil(one_way_drive_hours / max_comfortable_drive_hours_per_day)) - 1)
@@ -513,6 +590,10 @@ def recommend_trip_duration(
     }
 
 
+# ---------------------------------------------------------------------------
+# Full Trip Cost Estimator (Road BMW X3 30 MPG vs. Flight)
+# ---------------------------------------------------------------------------
+
 def estimate_trip_cost(
     mode: str,
     nights: int,
@@ -521,15 +602,20 @@ def estimate_trip_cost(
     avg_hotel_nightly_rate: float = 175.0,
     hotel_tax_rate: float = 0.14,
     free_breakfast_included: bool = True,
+    # Road inputs
     one_way_miles: float = 0.0,
     local_miles: Optional[float] = None,
     avg_fuel_price: float = 3.75,
     vehicle_mpg: float = 30.0,
+    vehicle_name: str = "BMW X3",
+    tank_gallons: float = 17.2,
     tolls_round_trip: float = 25.0,
+    # Flight inputs
     round_trip_flight_per_person: float = 360.0,
     rental_car_per_day: float = 65.0,
     use_rental_car: bool = True,
     airport_transfers_total: float = 70.0,
+    # Dining & Activities
     daily_dining_per_person: float = 75.0,
     attractions_per_person: float = 95.0,
     contingency_pct: float = 0.10,
@@ -541,15 +627,20 @@ def estimate_trip_cost(
     pax = max(1, int(travelers))
     rooms_i = max(1, int(rooms))
 
+    # Lodging (free parking assumed per hotel agent criteria!)
     lodging_base = avg_hotel_nightly_rate * nights_i * rooms_i
     lodging_total = round(lodging_base * (1.0 + hotel_tax_rate), 2)
 
+    # Dining (adjust for free breakfast savings of ~$14/person/morning)
     breakfast_savings = round(14.0 * pax * nights_i, 2) if free_breakfast_included else 0.0
     effective_daily_dining = max(35.0, daily_dining_per_person - (14.0 if free_breakfast_included else 0.0))
     dining_total = round(effective_daily_dining * pax * days_i, 2)
 
+    # Attractions
     attractions_total = round(attractions_per_person * pax, 2)
 
+    # Transportation
+    v_name = (vehicle_name or "BMW X3").strip()
     if mode_clean == "road":
         fuel_plan = plan_bmw_x3_fuel_budget(
             one_way_miles=one_way_miles,
@@ -557,11 +648,13 @@ def estimate_trip_cost(
             local_miles=local_miles,
             stay_days=days_i,
             mpg=vehicle_mpg,
+            tank_gallons=tank_gallons,
             fallback_price_per_gal=avg_fuel_price,
+            vehicle_name=v_name,
         )
         transport_breakdown = {
             "mode": "road",
-            "vehicle": f"BMW X3 ({vehicle_mpg:.0f} MPG)",
+            "vehicle": f"{v_name} ({vehicle_mpg:.0f} MPG)",
             "total_miles": fuel_plan["total_miles"],
             "gallons_needed": fuel_plan["gallons_needed"],
             "avg_fuel_price": avg_fuel_price,
@@ -614,6 +707,10 @@ def estimate_trip_cost(
         "per_person_expected": round(expected_total / pax, 2),
     }
 
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
 
 def _cli() -> int:
     parser = argparse.ArgumentParser(description="Trip Planner deterministic math engine")

@@ -43,6 +43,7 @@ def haversine_miles(
 
 
 def _road_distance_and_minutes(straight_miles: Optional[float]) -> Tuple[Optional[float], Optional[int]]:
+    """Estimate realistic driving distance (~1.25x straight line) and minutes."""
     if straight_miles is None:
         return None, None
     road_mi = round(max(0.4, straight_miles * 1.25), 1)
@@ -108,7 +109,17 @@ def _infer_cuisine_group(cuisine: str, explicit: Optional[str] = None) -> str:
         return "Indian / Asian"
     if "african" in c or "ethiopian" in c or "caribbean" in c or "jamaican" in c:
         return "African / Caribbean"
-    return "Other"
+    if "italian" in c or "pasta" in c or "trattoria" in c or "pizza" in c:
+        return "Italian"
+    if "thai" in c:
+        return "Thai"
+    if "japanese" in c or "sushi" in c or "ramen" in c:
+        return "Japanese"
+    if "bbq" in c or "smokehouse" in c or "american" in c or "grill" in c:
+        return "American / BBQ"
+    if "seafood" in c or "oyster" in c or "fish" in c:
+        return "Seafood"
+    return cuisine.strip() if cuisine and cuisine.strip() else "Other"
 
 
 def customize_trip_plan(
@@ -136,10 +147,16 @@ def customize_trip_plan(
     travelers = max(1, int(req.get("travelers") or 2))
     rooms = max(1, int(req.get("rooms") or 1))
     mpg = float(req.get("mpg") or 30.0)
+    tank_gallons = float(req.get("tank_gallons") or 17.2)
+    vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
+    min_octane = int(req.get("min_octane") or 89)
+    pref_cuisines = req.get("cuisines") or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"]
+    pref_dietary = req.get("dietary_options") or ["Chicken", "Vegetarian (Veg)", "Goat Meat"]
     destination = req.get("destination", "Destination")
     start_dt = parse_iso_date(req.get("start_date"))
     start_date_iso = start_dt.isoformat()
 
+    # 1. Resolve selected hotel + live date availability & booking links
     hotels = hotel_data.get("hotels") or []
     selected_hotel = hotels[0] if hotels else None
     if selected_hotel_name and hotels:
@@ -165,6 +182,7 @@ def customize_trip_plan(
         else None
     )
 
+    # Also pre-compute booking links for every hotel card so any hotel can be booked in 1 click
     enriched_hotels: List[Dict[str, Any]] = []
     for h in hotels:
         h_avail = check_hotel_availability(
@@ -177,6 +195,7 @@ def customize_trip_plan(
         )
         enriched_hotels.append({**h, "availability": h_avail})
 
+    # 2. Resolve selected route / scenic option
     route_options = _ensure_route_options(route)
     active_route_opt = route_options[0]
     if selected_route_option_id:
@@ -185,6 +204,7 @@ def customize_trip_plan(
                 active_route_opt = opt
                 break
 
+    # 3. Resolve selected spots + compute distance from selected hotel
     raw_spots = route.get("spots_to_visit") or []
     if selected_spot_names is not None:
         selected_set = {s.strip().lower() for s in selected_spot_names}
@@ -221,6 +241,7 @@ def customize_trip_plan(
         if is_sel:
             selected_spots.append(enriched)
 
+    # 4. Enrich restaurants with distance from chosen hotel + cuisine_group + reservation links
     rest_audits = reviews.get("restaurants") or []
     enriched_restaurants: List[Dict[str, Any]] = []
     dest_restaurants: List[Dict[str, Any]] = []
@@ -247,6 +268,7 @@ def customize_trip_plan(
         else:
             dest_restaurants.append(item)
 
+    # Prioritize balanced variety across Mexican, Mediterranean, and Indian/African while staying close to hotel
     dest_restaurants.sort(
         key=lambda x: (
             x["distance_from_hotel_miles"] if x["distance_from_hotel_miles"] is not None else 999.0,
@@ -254,6 +276,7 @@ def customize_trip_plan(
         )
     )
 
+    # 5. Assign spots to exact trip days (avoiding closed days when possible!) & attach day-specific availability
     en_route_selected = [s for s in selected_spots if s["is_en_route"]]
     dest_selected = sorted(
         [s for s in selected_spots if not s["is_en_route"]],
@@ -272,6 +295,7 @@ def customize_trip_plan(
 
     for sp in dest_selected:
         closed = {c.strip().lower() for c in (sp.get("closed_days") or [])}
+        # Pick the open exploration day with the fewest spots assigned so far
         open_days = [
             d_num for d_num in explore_day_nums
             if WEEKDAY_NAMES[(start_dt + timedelta(days=d_num - 1)).weekday()].lower() not in closed
@@ -281,6 +305,7 @@ def customize_trip_plan(
         buckets[best_day].append(sp)
         spot_day_map[sp["name"]] = best_day
 
+    # Attach exact calendar date, scheduled day & live availability + booking links to EVERY spot!
     default_dest_day = explore_day_nums[0]
     for sp in enriched_spots:
         assigned_day = spot_day_map.get(sp["name"], 1 if sp["is_en_route"] else default_dest_day)
@@ -297,6 +322,7 @@ def customize_trip_plan(
         sp["target_date"] = target_dt.isoformat()
         sp["availability"] = avail
 
+    # Refresh selected references so itinerary blocks get availability + booking URLs too
     selected_by_name = {sp["name"]: sp for sp in enriched_spots if sp["selected"]}
     en_route_selected = [selected_by_name[s["name"]] for s in en_route_selected if s["name"] in selected_by_name]
     buckets_enriched = {
@@ -304,6 +330,7 @@ def customize_trip_plan(
         for d, sp_list in buckets.items()
     }
 
+    # 6. Compute local driving miles & BMW X3 Fuel Budget
     spot_local_miles = sum(
         float(s["distance_from_hotel_miles"]) * 1.35
         for s in selected_by_name.values()
@@ -325,10 +352,13 @@ def customize_trip_plan(
         local_miles=estimated_local_miles,
         stay_days=days,
         mpg=mpg if mode == "road" else 28.0,
+        tank_gallons=tank_gallons if mode == "road" else 15.0,
         stop_evaluations=fuel_stops,
         fallback_price_per_gal=avg_fuel_price,
+        vehicle_name=vehicle_name if mode == "road" else "Rental Car",
     )
 
+    # 7. Recalculate Optimal Trip Length
     pace_factor = {"scenic_relaxed": 1.25, "balanced": 1.0, "packed": 0.8}.get(scenic_pace, 1.0)
     effective_spots_count = max(1, int(round(len(selected_by_name) * pace_factor)))
     updated_duration = recommend_trip_duration(
@@ -339,6 +369,7 @@ def customize_trip_plan(
         must_see_spots=effective_spots_count,
     )
 
+    # 8. Recalculate Itemized Budget
     unit = cost_data.get("unit_inputs") or {}
     hotel_rate = float(selected_hotel["nightly_rate"]) if selected_hotel else float(unit.get("avg_hotel_nightly_rate", 180.0))
     hotel_tax = float(selected_hotel.get("tax_rate", 0.145)) if selected_hotel else float(unit.get("hotel_tax_rate", 0.145))
@@ -357,6 +388,8 @@ def customize_trip_plan(
         local_miles=estimated_local_miles,
         avg_fuel_price=updated_fuel_budget["average_price_per_gal"],
         vehicle_mpg=mpg,
+        vehicle_name=vehicle_name,
+        tank_gallons=tank_gallons,
         tolls_round_trip=float(route.get("tolls_round_trip_estimate") or 20.0),
         round_trip_flight_per_person=float(unit.get("round_trip_flight_per_person") or route.get("round_trip_flight_per_person") or 360.0),
         daily_dining_per_person=float(unit.get("daily_dining_per_person") or 76.0),
@@ -366,6 +399,7 @@ def customize_trip_plan(
     baseline_total = float((cost_data.get("requested_budget") or {}).get("total_expected") or updated_budget["total_expected"])
     cost_delta = round(updated_budget["total_expected"] - baseline_total, 2)
 
+    # 9. Build Customized Day-by-Day Itinerary with Exact Dates, Availability & Direct Booking URLs
     custom_days = _build_custom_itinerary(
         req=req,
         start_dt=start_dt,
@@ -391,6 +425,14 @@ def customize_trip_plan(
             "selected_spot_count": len(selected_by_name),
             "total_spot_count": len(enriched_spots),
             "scenic_pace": scenic_pace,
+        },
+        "preferences": {
+            "vehicle_name": vehicle_name,
+            "mpg": mpg,
+            "tank_gallons": tank_gallons,
+            "min_octane": min_octane,
+            "cuisines": pref_cuisines,
+            "dietary_options": pref_dietary,
         },
         "selected_hotel": selected_hotel,
         "selected_hotel_availability": selected_hotel_availability,
@@ -426,6 +468,10 @@ def _build_custom_itinerary(
     days = max(2, int(req.get("days") or 4))
     origin = req.get("origin", "Origin")
     destination = req.get("destination", "Destination")
+    vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
+    pref_cuisines = req.get("cuisines") or ["Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"]
+    pref_dietary = req.get("dietary_options") or ["Chicken", "Vegetarian (Veg)", "Goat Meat"]
+    dietary_low = {d.lower() for d in pref_dietary}
 
     hotel_name = selected_hotel["name"] if selected_hotel else f"{destination} 3-Star+ Hotel"
     hotel_am = (selected_hotel.get("amenities") or {}) if selected_hotel else {}
@@ -454,11 +500,16 @@ def _build_custom_itinerary(
             return f"{d.get('high_f', 74)}°F / {d.get('low_f', 48)}°F · {d.get('conditions', 'Clear')}"
         return "Pleasant travel weather"
 
+    # Rotate cuisines cleanly across days following user's chosen cuisine preferences!
     ordered_rests: List[Dict[str, Any]] = []
-    for grp in ("Mexican", "Mediterranean", "Indian / Asian", "African / Caribbean"):
+    seen_groups = set()
+    for grp in pref_cuisines:
+        grp_low = grp.lower()
         for r in dest_restaurants:
-            if r.get("cuisine_group") == grp and r["name"] not in {x["name"] for x in ordered_rests}:
+            r_grp = (r.get("cuisine_group") or "").lower()
+            if (r_grp == grp_low or grp_low in r_grp or r_grp in grp_low) and r["name"] not in {x["name"] for x in ordered_rests}:
                 ordered_rests.append(r)
+                seen_groups.add(r_grp)
                 break
     for r in dest_restaurants:
         if r["name"] not in {x["name"] for x in ordered_rests}:
@@ -479,12 +530,25 @@ def _build_custom_itinerary(
         )
         rating = f" ({r['effective_rating']}★)" if r.get("effective_rating") else ""
         primary_url = (r.get("booking_links") or [{}])[0].get("url")
+        dish_bits: List[str] = []
+        if any("chicken" in d for d in dietary_low) and r.get("chicken_pick"):
+            dish_bits.append(f"Chicken: {r['chicken_pick']}")
+        if any("veg" in d for d in dietary_low) and r.get("veg_pick"):
+            dish_bits.append(f"Veg: {r['veg_pick']}")
+        if any(("goat" in d or "lamb" in d) for d in dietary_low) and r.get("goat_pick"):
+            dish_bits.append(f"Goat/Lamb: {r['goat_pick']}")
+        if any("seafood" in d for d in dietary_low) and r.get("seafood_pick"):
+            dish_bits.append(f"Seafood: {r['seafood_pick']}")
+        if not dish_bits:
+            if r.get("chicken_pick"):
+                dish_bits.append(f"Chicken: {r['chicken_pick']}")
+            if r.get("veg_pick"):
+                dish_bits.append(f"Veg: {r['veg_pick']}")
         return {
             "time": time_str,
             "activity": (
                 f"{meal} at {r['name']} [{r.get('cuisine_group', r.get('cuisine', ''))}]{rating}{dist} — "
-                f"Chicken: {r.get('chicken_pick', 'house special')}; "
-                f"Veg: {r.get('veg_pick', 'chef veg')}; Goat: {r.get('goat_pick', 'signature goat')}."
+                + "; ".join(dish_bits) + "."
             ),
             "tag": f"Dining · {r.get('cuisine_group', 'Local')}",
             "book_url": primary_url,
@@ -514,11 +578,12 @@ def _build_custom_itinerary(
 
     itinerary: List[Dict[str, Any]] = []
 
+    # --- Day 1: Outbound ---
     day1_blocks: List[Dict[str, Any]] = []
     if mode == "road":
         day1_blocks.append({
             "time": "7:00 AM",
-            "activity": f"Depart {origin} via {active_route_opt['name']} ({active_route_opt['corridor']} · {active_route_opt['one_way_miles']:.0f} mi / ~{active_route_opt.get('one_way_drive_hours', 9):.1f}h) in BMW X3.",
+            "activity": f"Depart {origin} via {active_route_opt['name']} ({active_route_opt['corridor']} · {active_route_opt['one_way_miles']:.0f} mi / ~{active_route_opt.get('one_way_drive_hours', 9):.1f}h) in {vehicle_name}.",
             "tag": "Scenic Route" if active_route_opt["id"] != "fastest" else "Route",
         })
         if fuel_stops and fuel_stops[0].get("selected"):
@@ -558,6 +623,7 @@ def _build_custom_itinerary(
         "blocks": day1_blocks,
     })
 
+    # --- Middle Exploration Days ---
     if days >= 3:
         slot_times = ["9:15 AM", "1:45 PM", "4:30 PM", "6:00 PM"]
         meal_cursor = 1
@@ -600,6 +666,7 @@ def _build_custom_itinerary(
                 "blocks": blocks,
             })
 
+    # --- Final Return Day ---
     ret_blocks: List[Dict[str, Any]] = [
         {"time": "8:00 AM", "activity": f"{bfast_text} Final morning swim at the heated pool & checkout.", "tag": "Hotel"},
     ]
@@ -614,7 +681,7 @@ def _build_custom_itinerary(
     if mode == "road":
         ret_blocks.append({
             "time": "10:00 AM – 6:30 PM",
-            "activity": f"Return drive to {origin} in BMW X3 with midpoint stretch & fuel stop.",
+            "activity": f"Return drive to {origin} in {vehicle_name} with midpoint stretch & fuel stop.",
             "tag": "Return Drive",
         })
     else:

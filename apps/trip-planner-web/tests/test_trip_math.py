@@ -21,6 +21,12 @@ from engine.trip_math import (
     recommend_trip_duration,
     select_best_fuel_stop,
 )
+from engine.vehicle_specs import (
+    VEHICLE_CATALOG,
+    _parse_tank_gallons_from_text,
+    compute_safe_refuel_interval,
+    lookup_vehicle_specs,
+)
 
 
 class TestFuelArbitrage(unittest.TestCase):
@@ -148,6 +154,7 @@ class TestMultiAgentOrchestrator(unittest.TestCase):
 
 class TestInteractiveMapAndCustomizer(unittest.TestCase):
     def test_haversine_distance_sanity(self):
+        # Dallas to Santa Fe straight-line is roughly ~560-570 miles
         d = haversine_miles(32.7767, -96.7970, 35.6870, -105.9378)
         self.assertIsNotNone(d)
         self.assertTrue(530 <= d <= 600, f"Unexpected Dallas->Santa Fe distance: {d}")
@@ -159,12 +166,14 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         base_cust = customize_trip_plan(plan, selected_hotel_name="El Rey Court")
         lodge_cust = customize_trip_plan(plan, selected_hotel_name="The Lodge at Santa Fe")
 
+        # Lodge at Santa Fe is closer to Santa Fe Plaza than El Rey Court, and has no free breakfast
         plaza_base = next(s for s in base_cust["spots"] if "Plaza" in s["name"])
         plaza_lodge = next(s for s in lodge_cust["spots"] if "Plaza" in s["name"])
         self.assertLess(plaza_lodge["distance_from_hotel_miles"], plaza_base["distance_from_hotel_miles"])
         self.assertGreater(base_cust["budget"]["breakfast_savings_applied"], 0.0)
         self.assertEqual(lodge_cust["budget"]["breakfast_savings_applied"], 0.0)
         self.assertGreater(lodge_cust["budget"]["total_expected"], base_cust["budget"]["total_expected"])
+        # Itinerary mentions selected hotel
         self.assertTrue(any("The Lodge at Santa Fe" in d["title"] for d in lodge_cust["custom_itinerary_days"]))
 
     def test_scenic_route_option_updates_mileage_fuel_and_waypoints(self):
@@ -229,6 +238,7 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         self.assertIn("adults=2", hotels_com)
 
     def test_attraction_closed_day_detection_and_smart_avoidance(self):
+        # 2026-05-19 is a Tuesday; Georgia O'Keeffe Museum closes Tuesdays & Wednesdays
         closed_spot = {
             "name": "Georgia O'Keeffe Museum & Railyard Market",
             "closed_days": ["Tuesday", "Wednesday"],
@@ -251,12 +261,76 @@ class TestInteractiveMapAndCustomizer(unittest.TestCase):
         self.assertIsNotNone(av["alternate_open_day"])
         self.assertTrue(any(l["url"] == "https://www.okeeffemuseum.org/visit/" for l in av["booking_links"]))
 
+        # When trip runs Mon May 18 -> Thu May 21 (Day 2 = Tue, Day 3 = Wed, Day 4 = Thu),
+        # and Mon May 18 -> Fri May 22 (Day 2 = Tue, Day 3 = Wed, Day 4 = Thu [open!]),
+        # customizer should automatically assign O'Keeffe Museum to Day 4 (Thursday)!
         plan = TripOrchestrator(force_demo=True).execute(
             {"mode": "road", "origin": "Dallas, TX", "destination": "Santa Fe, NM", "start_date": "2026-05-18", "days": 5, "travelers": 2}
         )
         okeeffe = next(s for s in plan["customization"]["spots"] if "O'Keeffe" in s["name"])
         self.assertEqual(okeeffe["scheduled_day"], 4)
         self.assertTrue(okeeffe["availability"]["is_open"])
+
+
+class TestCustomizableVehicleAndCuisines(unittest.TestCase):
+    def test_tank_capacity_text_parser(self):
+        self.assertEqual(_parse_tank_gallons_from_text("Fuel capacity: 14.5 US gal (55 L)"), 14.5)
+        self.assertEqual(_parse_tank_gallons_from_text("The fuel tank capacity is 65 L."), 17.2)
+        self.assertEqual(_parse_tank_gallons_from_text("Standard 18.8 gallons tank"), 18.8)
+
+    def test_vehicle_catalog_and_offline_lookup(self):
+        self.assertGreaterEqual(len(VEHICLE_CATALOG), 20)
+        specs = lookup_vehicle_specs("Toyota RAV4 Hybrid", use_live=False, allow_network=False)
+        self.assertEqual(specs["tank_gallons"], 14.5)
+        self.assertEqual(specs["typical_mpg"], 40.0)
+        self.assertEqual(specs["recommended_min_octane"], 87)
+        self.assertEqual(specs["full_tank_range_miles"], 580.0)
+        self.assertEqual(specs["safe_refuel_interval_miles"], compute_safe_refuel_interval(14.5, 40.0))
+
+        # Strips model year gracefully when matching catalog
+        yr_specs = lookup_vehicle_specs("2025 Honda CR-V", use_live=False, allow_network=False)
+        self.assertEqual(yr_specs["tank_gallons"], 14.0)
+
+    def test_custom_vehicle_mileage_tank_and_87_octane_flow(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "days": 4,
+            "travelers": 2,
+            "vehicle_name": "Toyota RAV4 Hybrid",
+            "mpg": 42.0,
+            "tank_gallons": 14.5,
+            "min_octane": 87,
+        })
+        fb = plan["customization"]["fuel_budget"]
+        self.assertEqual(fb["vehicle"], "Toyota RAV4 Hybrid")
+        self.assertEqual(fb["mpg"], 42.0)
+        self.assertEqual(fb["tank_gallons"], 14.5)
+        self.assertAlmostEqual(fb["full_tank_range_miles"], 609.0, places=1)
+        # With min_octane=87, Regular 87 is allowed and wins cheaper than 89/93
+        first_stop = plan["results"]["fuel-optimizer-agent"]["stops"][0]["selected"]
+        self.assertEqual(first_stop["octane"], 87)
+        self.assertIn("Toyota RAV4 Hybrid", plan["results"]["fuel-optimizer-agent"]["policy_summary"])
+        self.assertIn("Toyota RAV4 Hybrid", plan["customization"]["custom_itinerary_days"][0]["blocks"][0]["activity"])
+
+    def test_custom_cuisines_and_dietary_preferences(self):
+        plan = TripOrchestrator(force_demo=True).execute({
+            "mode": "road",
+            "origin": "Dallas, TX",
+            "destination": "Santa Fe, NM",
+            "days": 4,
+            "travelers": 2,
+            "cuisines": ["Italian", "Thai", "Korean"],
+            "dietary_options": ["Chicken", "Vegetarian (Veg)", "Seafood"],
+        })
+        rests = plan["customization"]["restaurants"]
+        groups = {r["cuisine_group"] for r in rests}
+        self.assertIn("Italian", groups)
+        self.assertIn("Thai", groups)
+        self.assertIn("Korean", groups)
+        self.assertEqual(plan["customization"]["preferences"]["cuisines"], ["Italian", "Thai", "Korean"])
+        self.assertEqual(plan["customization"]["preferences"]["dietary_options"], ["Chicken", "Vegetarian (Veg)", "Seafood"])
 
 
 if __name__ == "__main__":
