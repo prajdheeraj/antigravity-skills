@@ -18,11 +18,13 @@ Use this skill whenever the user wants to plan a road trip or flight trip, compa
 ## Step 1: Gather Missing Trip Parameters (If Needed)
 
 Check whether the user has already provided:
-1. **Travel Mode**: `Road` (BMW X3, 30 MPG) or `Flight` (or compare both)
+1. **Travel Mode**: `Road` or `Flight` (or compare both)
 2. **Origin & Destination** (city/state or region)
 3. **Travel Dates** (or target month/season) and **Requested Duration of Stay** (days/nights)
 4. **Travel Party** (number of travelers & hotel rooms needed; default: 2 travelers, 1 room)
-5. **Optional**: Budget preference, pace (relaxed vs. packed), or any must-see spots
+5. **Vehicle & Mileage (for Road Mode — customizable!)**: Vehicle make/model, user's average MPG, fuel tank capacity (look up on the web via `search_web` if the user provides a different vehicle), and minimum octane. Defaults if not specified: **BMW X3 · 30 MPG · 17.2 gal tank · Min 89 Octane**.
+6. **Cuisine & Dietary Preferences (customizable!)**: Preferred cuisines and protein/dietary choices. Defaults if not specified: **Mexican, Mediterranean & global spots with Chicken, Vegetarian (Veg), and Goat Meat**.
+7. **Optional**: Budget preference, pace (relaxed vs. packed), or any must-see spots
 
 If any of items 1–3 are missing, use `ask_question` (for structured choices like Road vs. Flight and pace/stay duration) or ask concisely in plain text before dispatching subagents. Do **not** re-ask details the user already stated.
 
@@ -42,9 +44,9 @@ Wait for Wave 1 to report back before launching Wave 2.
 ### Wave 2 — Parallel Specialist Fan-Out (Launch All in One Turn!)
 Once Wave 1 supplies the route corridors, stopover cities, mileage, and destination neighborhoods, launch these specialist subagents **in parallel**:
 1. **`weather-route-agent`**: Forecast or seasonal weather for origin, every stopover city along the route, and each day at the destination, plus road/flight weather alerts and packing tips.
-2. **`fuel-optimizer-agent`**: *(Always run for Road trips; also run for Flight trips if a rental car day-trip is included.)* Finds real stations along each refuel zone (~every 320–380 miles for the BMW X3 @ 30 MPG) prioritizing **Shell > Costco > Walmart Gas > Sam's Club Gas > Mobil > Exxon**, enforcing **minimum 89 octane** (`91/93` at Costco & Shell, `89` where available elsewhere) and the **`>$0.20/gal` cheapest-qualifying price override**, verified via `scripts/trip_math.py fuel` and `scripts/trip_math.py fuel-budget`.
+2. **`fuel-optimizer-agent`**: *(Always run for Road trips; also run for Flight trips if a rental car day-trip is included.)* Uses the user's vehicle (default **BMW X3 @ 30 MPG, 17.2 gal tank**, or looks up tank capacity on the web for any custom vehicle/MPG) to find real stations along each refuel zone (~74% of tank range) prioritizing **Shell > Costco > Walmart Gas > Sam's Club Gas > Mobil > Exxon**, enforcing the vehicle's **minimum octane** (default **89**, `91/93` at Costco & Shell) and the **`>$0.20/gal` cheapest-qualifying price override**, verified via `scripts/trip_math.py fuel` and `scripts/trip_math.py fuel-budget`.
 3. **`hotel-scout-agent`**: Finds **3-star+** hotels at the destination (and any overnight stopovers) strictly meeting ALL requirements: **amazing reviews**, **great ambiance**, **free breakfast OR on-site restaurant**, **heated swimming pool**, **included (free) parking**, **free Wi-Fi**, plus **exact-date availability checks & direct booking links** (official site, Google Hotels, Hotels.com, Booking.com).
-4. **`restaurant-dining-agent`**: Finds standout, **user-feedback-praised** restaurants at destination & major stopovers explicitly including **Mexican** and **Mediterranean** favorites alongside global gems with strong **chicken**, **vegetarian (veg)**, and **goat meat** options (highlighting specific must-try dishes & diner feedback).
+4. **`restaurant-dining-agent`**: Finds standout, **user-feedback-praised** restaurants at destination & major stopovers matching the user's chosen cuisines & dietary preferences (default: **Mexican**, **Mediterranean**, and global gems with strong **chicken**, **vegetarian (veg)**, and **goat meat** options — highlighting specific must-try dishes & diner feedback).
 
 ### Wave 3 — Cross-Platform Audit, Itinerary & Budget
 1. First invoke **`review-aggregator-agent`** with the full shortlist of hotels, attractions/spots to visit, and restaurants from Waves 1 & 2. It looks up **recent reviews (last 6–12 months)** across **Google, Hotels.com, TripAdvisor, Booking.com, and Yelp**, runs `scripts/trip_math.py rating` for every candidate, flags recent quality drops or amenity issues (e.g., heated pool closed or parking fees added), and returns ranked **Effective Ratings (out of 5.0)**.
