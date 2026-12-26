@@ -7,7 +7,7 @@ Each task requested by the user is implemented as an explicit, independent agent
     2. WeatherRouteAgent        — Weather along every route segment & destination day
     3. FuelOptimizerAgent       — BMW X3 (30 MPG) fuel stops with brand pref + min 89 + >$0.20 rule
     4. HotelScoutAgent          — 3-star+ hotels (heated pool, free breakfast/restaurant, free parking, free Wi-Fi)
-    5. RestaurantDiningAgent    — User-feedback Mexican, Mediterranean & Chicken/Veg/Goat restaurants
+    5. RestaurantDiningAgent    — Restaurants with Chicken, Veg & Goat Meat options
   Wave 3A:
     6. ReviewAggregatorAgent    — Cross-platform recent reviews (Google, Hotels.com, TripAdvisor, Booking, Yelp) -> Effective Rating
   Wave 3B (Concurrent):
@@ -27,12 +27,25 @@ from engine.customizer import customize_trip_plan
 from engine.demo_data import build_demo_bundle
 from engine.gemini_client import GeminiInteractionsRunner
 from engine.trip_math import (
+    DEFAULT_CUISINES,
+    DEFAULT_DIETARY_OPTIONS,
     compute_effective_rating,
     estimate_trip_cost,
     plan_bmw_x3_fuel_budget,
     recommend_trip_duration,
     select_best_fuel_stop,
 )
+from engine.vehicle_specs import compute_safe_refuel_interval
+
+
+def _clean_pref_list(raw: Any, default: List[str]) -> List[str]:
+    if isinstance(raw, list):
+        vals = [str(x).strip() for x in raw if str(x).strip()]
+        return vals if vals else list(default)
+    if isinstance(raw, str) and raw.strip():
+        vals = [x.strip() for x in raw.split(",") if x.strip()]
+        return vals if vals else list(default)
+    return list(default)
 
 
 @dataclass
@@ -93,6 +106,7 @@ class BaseTripAgent:
                 processed = self.post_process(raw, req, ctx)
                 mode_used = f"live ({runner.model} via {runner.transport_name})"
             else:
+                # Brief staggered pause so the live 3-wave visualization is readable in Demo Mode
                 time.sleep(0.28)
                 assert demo_bundle is not None
                 raw = self.demo_execute(req, ctx, demo_bundle)
@@ -124,6 +138,10 @@ class BaseTripAgent:
             )
 
 
+# ---------------------------------------------------------------------------
+# 1. Route & Stopover Agent (Wave 1)
+# ---------------------------------------------------------------------------
+
 class RouteStopoverAgent(BaseTripAgent):
     agent_id = "route-stopover-agent"
     display_name = "Route & Stopover Strategist"
@@ -136,8 +154,8 @@ class RouteStopoverAgent(BaseTripAgent):
             "distances, drive hours, stopover towns, airports, accurate GPS coordinates (lat/lng), and top attractions. "
             "Provide at least 2 selectable route_options (e.g., 'fastest' direct corridor and 'scenic' scenic-byway/detour option) "
             "with ordered [lat, lng] waypoints for interactive mapping. "
-            "For ROAD trips: space rest/scenic stops every 2-3 hours (130-200 miles), mark BMW X3 refuel zones "
-            "every ~320-380 miles, and add overnight stopovers if one-way drive > 7.5 hours. "
+            "For ROAD trips: space rest/scenic stops every 2-3 hours (130-200 miles), mark vehicle refuel zones "
+            "based on the user's vehicle tank capacity and MPG (keeping ~25% fuel reserve), and add overnight stopovers if one-way drive > 7.5 hours. "
             "For FLIGHT trips: pick best airports, typical nonstop/1-stop airlines, flight time, round-trip fare estimate, "
             "and scenic destination day-trip loops. Return strictly valid JSON matching the schema."
         )
@@ -227,16 +245,22 @@ class RouteStopoverAgent(BaseTripAgent):
         }
 
     def build_prompt(self, req: Dict[str, Any], ctx: Dict[str, Any]) -> str:
+        safe_refuel = compute_safe_refuel_interval(req["tank_gallons"], req["mpg"])
         return (
             f"Plan the route and stopovers for a {req['mode'].upper()} trip from {req['origin']} "
             f"to {req['destination']} starting around {req['start_date']} for {req['days']} days "
-            f"({req['travelers']} travelers). Vehicle (if road): BMW X3 averaging {req['mpg']} MPG. "
+            f"({req['travelers']} travelers). Vehicle (if road): {req['vehicle_name']} averaging {req['mpg']} MPG "
+            f"with a {req['tank_gallons']} gal fuel tank (plan refuel zones roughly every ~{safe_refuel:.0f} miles). "
             f"Include 4-6 well-spaced stopovers (with enough rest/fuel/scenic stops) and 6-8 standout spots to visit."
         )
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
         return demo_bundle["route"]
 
+
+# ---------------------------------------------------------------------------
+# 2. Weather Along Route Agent (Wave 2)
+# ---------------------------------------------------------------------------
 
 class WeatherRouteAgent(BaseTripAgent):
     agent_id = "weather-route-agent"
@@ -305,19 +329,23 @@ class WeatherRouteAgent(BaseTripAgent):
         return demo_bundle["weather"]
 
 
+# ---------------------------------------------------------------------------
+# 3. BMW X3 Fuel Station Optimizer Agent (Wave 2)
+# ---------------------------------------------------------------------------
+
 class FuelOptimizerAgent(BaseTripAgent):
     agent_id = "fuel-optimizer-agent"
-    display_name = "BMW X3 Fuel Optimizer"
-    role_summary = "Finds lowest-cost >=89 octane stops (Shell > Costco > Walmart > Sam's > Mobil > Exxon; >$0.20 override)."
+    display_name = "Vehicle Fuel Optimizer"
+    role_summary = "Finds lowest-cost fuel stops for your vehicle's MPG, tank size & min octane (Shell > Costco > Walmart > Sam's > Mobil > Exxon; >$0.20 override)."
     wave = "Wave 2"
 
     def system_instruction(self) -> str:
         return (
-            "You are the BMW X3 (30 MPG) Fuel Station Optimizer agent. Use Google Search to find real gas stations "
+            "You are the Vehicle Fuel Station Optimizer agent. Use Google Search to find real gas stations "
             "at each refuel corridor along the route (and destination top-off) specifically from these 6 preferred brands "
             "in preference order: 1. Shell, 2. Costco, 3. Walmart Gas (incl. Murphy USA), 4. Sam's Club Gas, 5. Mobil, 6. Exxon. "
             "Report real addresses and current/recent local prices per gallon for grades 87, 89, 91, and/or 93 "
-            "(note Costco typically has 87 & 91/93). Our deterministic engine will apply the strict minimum 89 octane rule, "
+            "(note Costco typically has 87 & 91/93). Our deterministic engine will apply the user's minimum octane rule, "
             "91/93 preference for Costco & Shell, and the >$0.20/gal cheapest-qualifying price override. Return valid JSON."
         )
 
@@ -372,29 +400,34 @@ class FuelOptimizerAgent(BaseTripAgent):
     def build_prompt(self, req: Dict[str, Any], ctx: Dict[str, Any]) -> str:
         route = ctx.get("route-stopover-agent", {})
         stops = [f"{s.get('city')} (~{s.get('cumulative_miles', 0)} mi)" for s in route.get("stopovers", [])]
+        safe_refuel = compute_safe_refuel_interval(req["tank_gallons"], req["mpg"])
         if req["mode"] == "road":
             return (
                 f"Find real gas station candidates along {route.get('primary_corridor', '')} "
                 f"from {req['origin']} to {req['destination']} (~{route.get('one_way_miles', 500)} miles one-way) "
-                f"for a BMW X3 averaging {req['mpg']} MPG (plan refuel zones every ~320-380 miles + destination top-off). "
+                f"for a {req['vehicle_name']} averaging {req['mpg']} MPG with a {req['tank_gallons']} gal tank "
+                f"(plan refuel zones every ~{safe_refuel:.0f} miles + destination top-off; minimum {req['min_octane']} octane). "
                 f"Corridor stops: {', '.join(stops)}. Include at least 3-4 candidate stations per refuel zone from "
-                f"Shell, Costco, Walmart Gas, Sam's Club Gas, Mobil, Exxon with recent local 89 and 91/93 prices."
+                f"Shell, Costco, Walmart Gas, Sam's Club Gas, Mobil, Exxon with recent local 87, 89, and 91/93 prices."
             )
         return (
             f"Find 3-4 low-cost fuel station candidates near {req['destination']} airport / hotel area for a rental car "
-            f"return top-off from Shell, Costco, Walmart Gas, Sam's Club Gas, Mobil, Exxon with current local 89 and 91/93 prices."
+            f"return top-off from Shell, Costco, Walmart Gas, Sam's Club Gas, Mobil, Exxon with current local 87, 89, and 91/93 prices."
         )
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
         return {
-            "price_source_note": "Representative local corridor prices evaluated live with deterministic BMW X3 arbitrage rules.",
+            "price_source_note": f"Representative local corridor prices evaluated live with deterministic {req['vehicle_name']} arbitrage rules.",
             "stops": demo_bundle["fuel_stops_raw"],
         }
 
     def post_process(self, raw_data: Dict[str, Any], req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """Deterministically run our exact vehicle fuel arbitrage & consumption math."""
         min_octane = int(req.get("min_octane", 89))
         max_spread = float(req.get("max_spread", 0.20))
         mpg = float(req.get("mpg", 30.0))
+        tank_gallons = float(req.get("tank_gallons", 17.2))
+        vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
 
         evaluated_stops = []
         for idx, stop in enumerate(raw_data.get("stops") or []):
@@ -423,19 +456,26 @@ class FuelOptimizerAgent(BaseTripAgent):
             local_miles=local_miles,
             stay_days=int(req.get("days", 4)),
             mpg=mpg if is_road else 28.0,
+            tank_gallons=tank_gallons if is_road else 15.0,
             stop_evaluations=evaluated_stops,
+            vehicle_name=vehicle_name if is_road else "Rental Car",
         )
 
         return {
             "policy_summary": (
-                f"BMW X3 ({mpg:.0f} MPG) | Brand Order: Shell > Costco > Walmart Gas > Sam's Club Gas > Mobil > Exxon | "
-                f"Min {min_octane} Octane (91/93 at Costco & Shell, 89 elsewhere) | >${max_spread:.2f}/gal Price Override Active"
+                f"{vehicle_name} ({mpg:.1f} MPG · {tank_gallons:.1f} gal tank) | "
+                f"Brand Order: Shell > Costco > Walmart Gas > Sam's Club Gas > Mobil > Exxon | "
+                f"Min {min_octane} Octane | >${max_spread:.2f}/gal Price Override Active"
             ),
             "price_source_note": raw_data.get("price_source_note", ""),
             "fuel_budget": fuel_budget,
             "stops": evaluated_stops,
         }
 
+
+# ---------------------------------------------------------------------------
+# 4. 3-Star+ Hotel & Amenities Scout Agent (Wave 2)
+# ---------------------------------------------------------------------------
 
 class HotelScoutAgent(BaseTripAgent):
     agent_id = "hotel-scout-agent"
@@ -510,10 +550,14 @@ class HotelScoutAgent(BaseTripAgent):
         }
 
 
+# ---------------------------------------------------------------------------
+# 5. Restaurant & Dining Scout Agent (Chicken, Veg & Goat) (Wave 2)
+# ---------------------------------------------------------------------------
+
 class RestaurantDiningAgent(BaseTripAgent):
     agent_id = "restaurant-dining-agent"
-    display_name = "Culinary Scout (Mexican/Med/Goat)"
-    role_summary = "Curates user-praised Mexican, Mediterranean & global spots with chicken, veg & goat options."
+    display_name = "Culinary & Dining Scout"
+    role_summary = "Curates user-feedback-praised restaurants matching your chosen cuisines and dietary/protein preferences."
     wave = "Wave 2"
 
     def system_instruction(self) -> str:
@@ -521,9 +565,9 @@ class RestaurantDiningAgent(BaseTripAgent):
             "You are the Culinary & Dining Scout agent. Use Google Search to find real, currently open, "
             "strongly diner-praised restaurants at the destination (and key road stopovers) driven by recent "
             "user feedback on Google Reviews, Yelp, and TripAdvisor. "
-            "MUST include standout MEXICAN (e.g., birria de chivo / goat birria, pollo asado/mole, chile relleno/veg) "
-            "AND MEDITERRANEAN (e.g., chicken shawarma/tawook, falafel/mezze veg platter, braised goat/lamb kabob/kafta) "
-            "spots alongside top Indian/Caribbean/Ethiopian goat, chicken & vegetarian restaurants! "
+            "Prioritize the exact cuisines and dietary/protein preferences requested in the prompt (for example "
+            "Mexican, Mediterranean, Indian, Italian, Thai, Seafood, etc., and requested options such as chicken, "
+            "vegetarian, goat meat, seafood, vegan, halal, or gluten-free). "
             "Summarize what real diners praise in user_feedback_summary. Return strictly valid JSON."
         )
 
@@ -547,6 +591,7 @@ class RestaurantDiningAgent(BaseTripAgent):
                             "chicken_pick": {"type": "string"},
                             "veg_pick": {"type": "string"},
                             "goat_pick": {"type": "string"},
+                            "seafood_pick": {"type": "string"},
                             "ambiance": {"type": "string"},
                             "user_feedback_summary": {"type": "string"},
                         },
@@ -560,16 +605,24 @@ class RestaurantDiningAgent(BaseTripAgent):
     def build_prompt(self, req: Dict[str, Any], ctx: Dict[str, Any]) -> str:
         route = ctx.get("route-stopover-agent", {})
         stops = [s.get("city", "") for s in route.get("stopovers", [])[:3]]
+        cuisines_str = ", ".join(req.get("cuisines") or DEFAULT_CUISINES)
+        dietary_str = ", ".join(req.get("dietary_options") or DEFAULT_DIETARY_OPTIONS)
         return (
             f"Find 6 outstanding restaurants in {req['destination']} based on recent user feedback "
             + (f"(plus 1 great stopover lunch option near {', '.join(stops)}) " if req["mode"] == "road" and stops else "")
-            + "explicitly including at least 1-2 top MEXICAN spots, 1-2 top MEDITERRANEAN spots, and top Indian/African/Caribbean "
-            "gems — all excelling at CHICKEN, VEGETARIAN (VEG), and GOAT MEAT dishes. Include GPS lat/lng and what recent diners rave about."
+            + f"explicitly matching the traveler's preferred cuisines: {cuisines_str}. "
+            f"Every recommendation should strongly cover their dietary/protein preferences: {dietary_str}. "
+            "Include accurate GPS lat/lng, cuisine_group matching one of their preferred cuisines, signature dishes "
+            "(chicken_pick, veg_pick, goat_pick, and seafood_pick if relevant), and what recent diners rave about."
         )
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
         return {"restaurants": demo_bundle["restaurants"]}
 
+
+# ---------------------------------------------------------------------------
+# 6. Cross-Platform Review & Effective Rating Auditor Agent (Wave 3A)
+# ---------------------------------------------------------------------------
 
 class ReviewAggregatorAgent(BaseTripAgent):
     agent_id = "review-aggregator-agent"
@@ -649,6 +702,7 @@ class ReviewAggregatorAgent(BaseTripAgent):
         }
 
     def post_process(self, raw_data: Dict[str, Any], req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """Run deterministic cross-platform Bayesian + recency Effective Rating math on every place."""
         def _score_list(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             scored = []
             for item in items or []:
@@ -681,6 +735,10 @@ class ReviewAggregatorAgent(BaseTripAgent):
             "restaurants": _score_list(raw_data.get("restaurants") or []),
         }
 
+
+# ---------------------------------------------------------------------------
+# 7. Itinerary Architect & Optimal Duration Agent (Wave 3B)
+# ---------------------------------------------------------------------------
 
 class ItineraryDurationAgent(BaseTripAgent):
     agent_id = "itinerary-duration-agent"
@@ -751,14 +809,16 @@ class ItineraryDurationAgent(BaseTripAgent):
         )
 
     def demo_execute(self, req: Dict[str, Any], ctx: Dict[str, Any], demo_bundle: Dict[str, Any]) -> Dict[str, Any]:
+        cuisines_str = ", ".join(req.get("cuisines") or DEFAULT_CUISINES)
+        dietary_str = ", ".join(req.get("dietary_options") or DEFAULT_DIETARY_OPTIONS)
         return {
             "pacing_advice": (
-                "Balanced travel-to-explore cadence with heated-pool unwind blocks, timed museum entries, "
-                "and top-rated Mexican, Mediterranean & chicken/veg/goat dining integrated without backtracking."
+                f"Balanced travel-to-explore cadence with heated-pool unwind blocks, timed museum entries, "
+                f"and top-rated {cuisines_str} dining ({dietary_str}) integrated without backtracking."
             ),
             "reservation_checklist": [
                 "Book top 3-star+ hotel early to lock complimentary parking & courtyard/suite rooms.",
-                "Reserve dinner at the highest-rated Mexican, Mediterranean & goat dining rooms 3–5 days ahead.",
+                f"Reserve dinner at top-rated {cuisines_str} dining rooms 3–5 days ahead.",
                 "Reserve timed-entry museum / national monument passes before departure.",
                 "Check Costco / Sam's Club gas station hours if arriving late evening (use Shell 24/7 backup).",
             ],
@@ -781,6 +841,10 @@ class ItineraryDurationAgent(BaseTripAgent):
             "days": raw_data.get("days") or [],
         }
 
+
+# ---------------------------------------------------------------------------
+# 8. Trip Cost & Budget Estimator Agent (Wave 3B)
+# ---------------------------------------------------------------------------
 
 class CostEstimatorAgent(BaseTripAgent):
     agent_id = "cost-estimator-agent"
@@ -830,6 +894,8 @@ class CostEstimatorAgent(BaseTripAgent):
         hotels = demo_bundle["hotels"]
         top_hotel = hotels[0]
         tickets = sum(float(s.get("ticket_estimate") or 0.0) for s in demo_bundle["route"]["spots_to_visit"])
+        v_name = req.get("vehicle_name") or "BMW X3"
+        cuisines_str = ", ".join((req.get("cuisines") or DEFAULT_CUISINES)[:3])
         return {
             "avg_hotel_nightly_rate": float(top_hotel["nightly_rate"]),
             "hotel_tax_rate": float(top_hotel.get("tax_rate", 0.15)),
@@ -839,9 +905,9 @@ class CostEstimatorAgent(BaseTripAgent):
             "round_trip_flight_per_person": float(demo_bundle.get("flight_benchmark_per_person", 360.0)),
             "rental_car_per_day": 68.0,
             "money_saving_tips": [
-                "Use Shell Fuel Rewards ($0.05–$0.10/gal off) or Costco Gas (91/93 Premium) to keep BMW X3 fuel costs low.",
+                f"Use Shell Fuel Rewards ($0.05–$0.10/gal off) or Costco Gas to keep {v_name} fuel costs low.",
                 "Free hotel parking saves ~$35/night (~$140+ on a 4-night stay) versus downtown garages.",
-                "Free hotel breakfast offsets ~$14/person/morning so you can splurge on Mexican, Mediterranean & goat dinners.",
+                f"Free hotel breakfast offsets ~$14/person/morning so you can splurge on top {cuisines_str} dinners.",
                 "Book museum / national park combo passes online to save 15–20% on attraction fees.",
             ],
         }
@@ -857,6 +923,8 @@ class CostEstimatorAgent(BaseTripAgent):
         travelers = max(1, int(req.get("travelers", 2)))
         rooms = max(1, int(req.get("rooms", 1)))
         mpg = float(req.get("mpg", 30.0))
+        tank_gallons = float(req.get("tank_gallons", 17.2))
+        vehicle_name = (req.get("vehicle_name") or "BMW X3").strip()
 
         avg_hotel = float(raw_data.get("avg_hotel_nightly_rate") or 180.0)
         tax_rate = float(raw_data.get("hotel_tax_rate") or 0.145)
@@ -880,6 +948,8 @@ class CostEstimatorAgent(BaseTripAgent):
             one_way_miles=one_way_miles,
             avg_fuel_price=avg_fuel_price,
             vehicle_mpg=mpg,
+            vehicle_name=vehicle_name,
+            tank_gallons=tank_gallons,
             tolls_round_trip=tolls,
             round_trip_flight_per_person=flight_pp,
             rental_car_per_day=rental_day,
@@ -887,6 +957,7 @@ class CostEstimatorAgent(BaseTripAgent):
             attractions_per_person=attractions,
         )
 
+        # Also calculate recommended optimal duration cost and alternate mode (Road vs Flight) comparison!
         dur_rec = recommend_trip_duration(
             mode=mode,
             requested_days=req_days,
@@ -905,6 +976,8 @@ class CostEstimatorAgent(BaseTripAgent):
             one_way_miles=one_way_miles,
             avg_fuel_price=avg_fuel_price,
             vehicle_mpg=mpg,
+            vehicle_name=vehicle_name,
+            tank_gallons=tank_gallons,
             tolls_round_trip=tolls,
             round_trip_flight_per_person=flight_pp,
             rental_car_per_day=rental_day,
@@ -924,6 +997,8 @@ class CostEstimatorAgent(BaseTripAgent):
             one_way_miles=one_way_miles,
             avg_fuel_price=avg_fuel_price,
             vehicle_mpg=mpg,
+            vehicle_name=vehicle_name,
+            tank_gallons=tank_gallons,
             tolls_round_trip=tolls,
             round_trip_flight_per_person=flight_pp,
             rental_car_per_day=rental_day,
@@ -954,6 +1029,10 @@ class CostEstimatorAgent(BaseTripAgent):
             "money_saving_tips": raw_data.get("money_saving_tips") or [],
         }
 
+
+# ---------------------------------------------------------------------------
+# 3-Wave Parallel Orchestrator
+# ---------------------------------------------------------------------------
 
 ALL_AGENTS: List[BaseTripAgent] = [
     RouteStopoverAgent(),
@@ -1005,9 +1084,13 @@ class TripOrchestrator:
             "days": max(2, int(trip_request.get("days") or 4)),
             "travelers": max(1, int(trip_request.get("travelers") or 2)),
             "rooms": max(1, int(trip_request.get("rooms") or 1)),
-            "mpg": float(trip_request.get("mpg") or 30.0),
+            "vehicle_name": (trip_request.get("vehicle_name") or "BMW X3").strip(),
+            "mpg": max(8.0, float(trip_request.get("mpg") or 30.0)),
+            "tank_gallons": max(8.0, float(trip_request.get("tank_gallons") or 17.2)),
             "min_octane": int(trip_request.get("min_octane") or 89),
             "max_spread": float(trip_request.get("max_spread") or 0.20),
+            "cuisines": _clean_pref_list(trip_request.get("cuisines"), DEFAULT_CUISINES),
+            "dietary_options": _clean_pref_list(trip_request.get("dietary_options"), DEFAULT_DIETARY_OPTIONS),
         }
 
         def _send(event_type: str, payload: Dict[str, Any]) -> None:
@@ -1067,6 +1150,7 @@ class TripOrchestrator:
                             "error": res.error,
                         }
 
+        # Execute the 3-Wave Pipeline
         _run_wave("Wave 1 — Route & Stopover Foundation", [RouteStopoverAgent()])
         _run_wave(
             "Wave 2 — Parallel Specialist Research (4 Agents)",
@@ -1090,6 +1174,7 @@ class TripOrchestrator:
             "agent_runs": agent_meta,
             "results": ctx,
         }
+        # Attach initial customization state (default top hotel, primary route, default spots + distances)
         final_plan["customization"] = customize_trip_plan(final_plan)
         _send("plan_complete", final_plan)
         return final_plan
